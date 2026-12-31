@@ -53,7 +53,7 @@ pub fn set_enabled(item: &StartupItem, enabled: bool) -> Result<(), String> {
         bytes[0] = 0x03;
         bytes[4..12].copy_from_slice(&filetime_now().to_le_bytes());
     }
-    key.set_raw_value(&item.name, &RegValue { bytes, vtype: REG_BINARY })
+    key.set_raw_value(&item.name, &RegValue { bytes: bytes.into(), vtype: REG_BINARY })
         .map_err(|e| friendly(e, item.scope))
 }
 

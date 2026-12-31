@@ -6,7 +6,7 @@ use crate::model::{is_windows_path, Source, StartupItem};
 use crate::sources;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Clone, Debug)]
 pub struct ProcInfo {

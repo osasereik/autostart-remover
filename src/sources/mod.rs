@@ -3,6 +3,7 @@ pub mod registry;
 pub mod scheduled_tasks;
 pub mod services;
 pub mod startup_folder;
+pub mod store_apps;
 
 use crate::model::StartupItem;
 
@@ -16,16 +17,22 @@ pub fn scan_all() -> Scan {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
 
-    items.extend(registry::scan());
-    items.extend(startup_folder::scan());
-    match scheduled_tasks::scan() {
-        Ok(v) => items.extend(v),
-        Err(e) => warnings.push(format!("Scheduled tasks: {e}")),
-    }
-    match services::scan() {
-        Ok(v) => items.extend(v),
-        Err(e) => warnings.push(format!("Services: {e}")),
-    }
+    let debug = std::env::var_os("AUTOSTART_DEBUG").is_some();
+    let mut timed = |label: &str, f: &mut dyn FnMut() -> Result<Vec<StartupItem>, String>| {
+        let t = std::time::Instant::now();
+        match f() {
+            Ok(v) => items.extend(v),
+            Err(e) => warnings.push(format!("{label}: {e}")),
+        }
+        if debug {
+            eprintln!("{label}: {:?}", t.elapsed());
+        }
+    };
+    timed("Registry", &mut || Ok(registry::scan()));
+    timed("Startup folders", &mut || Ok(startup_folder::scan()));
+    timed("Scheduled tasks", &mut scheduled_tasks::scan);
+    timed("Services", &mut services::scan);
+    timed("Store apps", &mut || Ok(store_apps::scan()));
 
     items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Scan { items, warnings }
@@ -38,6 +45,7 @@ pub fn set_enabled(item: &StartupItem, enabled: bool) -> Result<(), String> {
         RegistryRun | StartupFolder => approved::set_enabled(item, enabled),
         RegistryRunOnce => Err("RunOnce entries run a single time and cannot be disabled; delete the entry instead.".into()),
         ScheduledTask => scheduled_tasks::set_enabled(&item.location, enabled),
+        StoreApp => store_apps::set_enabled(&item.location, enabled),
         Service => services::set_enabled(&item.location, enabled),
     }
 }

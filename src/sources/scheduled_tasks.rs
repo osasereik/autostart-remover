@@ -71,8 +71,8 @@ fn walk(folder: &ITaskFolder, out: &mut Vec<StartupItem>) {
 }
 
 unsafe fn inspect(task: &IRegisteredTask) -> Option<StartupItem> {
-    let path = task.Path().ok()?.to_string();
-    let name = task.Name().ok()?.to_string();
+    let path = bs(&task.Path().ok()?);
+    let name = bs(&task.Name().ok()?);
     let def = task.Definition().ok()?;
 
     // Only tasks that fire at logon or boot count as startup items.
@@ -115,8 +115,8 @@ unsafe fn inspect(task: &IRegisteredTask) -> Option<StartupItem> {
             let mut args = BSTR::new();
             let _ = exec.Path(&mut p);
             let _ = exec.Arguments(&mut args);
-            let p = expand_env(&p.to_string());
-            let args = args.to_string();
+            let p = expand_env(&bs(&p));
+            let args = bs(&args);
             command = if args.is_empty() { format!("\"{p}\"") } else { format!("\"{p}\" {args}") };
             break;
         }
@@ -133,11 +133,11 @@ unsafe fn inspect(task: &IRegisteredTask) -> Option<StartupItem> {
     let is_windows = path.to_lowercase().starts_with("\\microsoft\\");
 
     let mut details = trigger_kinds.join(", ");
-    let author = author.to_string();
+    let author = bs(&author);
     if !author.is_empty() && !author.starts_with("$(") {
         details.push_str(&format!(" · Author: {author}"));
     }
-    let description = description.to_string();
+    let description = bs(&description);
     if !description.is_empty() && !description.starts_with("$(") {
         details.push_str(&format!("\n{description}"));
     }
@@ -173,6 +173,10 @@ pub fn set_enabled(task_path: &str, enabled: bool) -> Result<(), String> {
             format!("Task Scheduler error: {e}")
         }
     })
+}
+
+fn bs(b: &BSTR) -> String {
+    String::from_utf16_lossy(b)
 }
 
 fn split_path(path: &str) -> (&str, &str) {

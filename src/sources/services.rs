@@ -93,7 +93,8 @@ fn resolve_indirect(s: &str) -> String {
         return s.to_string();
     }
     use windows::Win32::UI::Shell::SHLoadIndirectString;
-    let src = HSTRING::from(s);
+    let expanded = expand_env(s);
+    let src = HSTRING::from(expanded.as_str());
     let mut buf = [0u16; 1024];
     let ok = unsafe { SHLoadIndirectString(PCWSTR(src.as_ptr()), &mut buf, None) }.is_ok();
     if ok {
@@ -102,7 +103,13 @@ fn resolve_indirect(s: &str) -> String {
             return out;
         }
     }
-    s.to_string()
+    // Driver-package strings look like `@oem45.inf,%Key%;Fallback text`.
+    if let Some((_, fallback)) = expanded.rsplit_once(';') {
+        if !fallback.trim().is_empty() {
+            return fallback.trim().to_string();
+        }
+    }
+    String::new()
 }
 
 struct ScmHandle(SC_HANDLE);

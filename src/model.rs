@@ -7,13 +7,15 @@ pub enum Source {
     StartupFolder,
     ScheduledTask,
     Service,
+    StoreApp,
 }
 
 impl Source {
-    pub const ALL: [Source; 5] = [
+    pub const ALL: [Source; 6] = [
         Source::RegistryRun,
         Source::RegistryRunOnce,
         Source::StartupFolder,
+        Source::StoreApp,
         Source::ScheduledTask,
         Source::Service,
     ];
@@ -25,6 +27,7 @@ impl Source {
             Source::StartupFolder => "Startup folder",
             Source::ScheduledTask => "Scheduled task",
             Source::Service => "Service",
+            Source::StoreApp => "Store app",
         }
     }
 
@@ -35,6 +38,7 @@ impl Source {
             Source::StartupFolder => "Folder",
             Source::ScheduledTask => "Task",
             Source::Service => "Service",
+            Source::StoreApp => "Store app",
         }
     }
 }
@@ -180,4 +184,41 @@ pub fn is_windows_path(p: &std::path::Path) -> bool {
     p.to_string_lossy()
         .to_lowercase()
         .starts_with(&root.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_command_with_args() {
+        let p = exe_from_command(r#""C:\Program Files\Foo\foo.exe" --tray --quiet"#).unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\Program Files\Foo\foo.exe"));
+    }
+
+    #[test]
+    fn unquoted_command_with_spaces_in_path() {
+        let p = exe_from_command(r"C:\Program Files\Foo Bar\foo.exe -k netsvcs").unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\Program Files\Foo Bar\foo.exe"));
+    }
+
+    #[test]
+    fn nt_device_prefix_is_stripped() {
+        let p = exe_from_command(r"\??\C:\Windows\system32\foo.exe").unwrap();
+        assert_eq!(p, PathBuf::from(r"C:\Windows\system32\foo.exe"));
+    }
+
+    #[test]
+    fn env_vars_expand() {
+        std::env::set_var("AUTOSTART_TEST_VAR", "X:\\dir");
+        assert_eq!(expand_env("%AUTOSTART_TEST_VAR%\\a.exe"), "X:\\dir\\a.exe");
+        assert_eq!(expand_env("%NOPE_NOT_SET%\\a.exe"), "%NOPE_NOT_SET%\\a.exe");
+        assert_eq!(expand_env("plain"), "plain");
+    }
+
+    #[test]
+    fn empty_command_gives_none() {
+        assert!(exe_from_command("").is_none());
+        assert!(exe_from_command("   ").is_none());
+    }
 }

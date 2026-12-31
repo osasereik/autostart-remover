@@ -52,9 +52,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.all_styles_mut(|s| s.spacing.item_spacing = egui::vec2(8.0, 6.0));
 
         let snap_rx = spawn_monitor(cc.egui_ctx.clone());
         let mut app = Self {
@@ -168,8 +166,8 @@ impl App {
 
     // ----- UI -----------------------------------------------------------------
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("Autostart Manager");
@@ -182,7 +180,7 @@ impl App {
                     } else {
                         if ui.button("Relaunch as administrator").clicked() {
                             if elevation::relaunch_as_admin() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             } else {
                                 self.set_status("Elevation was cancelled or failed.", true);
                             }
@@ -198,8 +196,8 @@ impl App {
         });
     }
 
-    fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(s) = &self.status {
                     if s.at.elapsed() > Duration::from_secs(12) {
@@ -221,19 +219,21 @@ impl App {
         });
     }
 
-    fn startup_tab(&mut self, ctx: &egui::Context) {
+    fn startup_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         let selected_id = self.selected.clone();
         if let Some(id) = selected_id.as_deref() {
             if self.item(id).is_some() {
-                egui::SidePanel::right("details")
+                egui::Panel::right("details")
                     .resizable(true)
-                    .default_width(360.0)
-                    .min_width(260.0)
-                    .show(ctx, |ui| self.item_details(ui, id));
+                    .default_size(360.0)
+                    .min_size(260.0)
+                    .show(ui, |ui| self.item_details(ui, id));
             }
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let scanning = self.scan_rx.is_some();
                 if ui.add_enabled(!scanning, egui::Button::new("⟳ Refresh")).clicked() {
@@ -406,6 +406,11 @@ impl App {
                             elevation::shell_open("services.msc", None);
                         }
                     }
+                    Source::StoreApp => {
+                        if ui.button("Open Startup settings").clicked() {
+                            elevation::shell_open("ms-settings:startupapps", None);
+                        }
+                    }
                 }
                 if ui.button("Copy command").clicked() {
                     ui.ctx().copy_text(it.command.clone());
@@ -419,19 +424,19 @@ impl App {
         });
     }
 
-    fn running_tab(&mut self, ctx: &egui::Context) {
+    fn running_tab(&mut self, ui: &mut egui::Ui) {
         let sel = self.selected_app.clone();
         if let Some(key) = sel.as_deref() {
             if self.group(key).is_some() {
-                egui::SidePanel::right("app_details")
+                egui::Panel::right("app_details")
                     .resizable(true)
-                    .default_width(380.0)
-                    .min_width(280.0)
-                    .show(ctx, |ui| self.app_details(ui, key));
+                    .default_size(380.0)
+                    .min_size(280.0)
+                    .show(ui, |ui| self.app_details(ui, key));
             }
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let snap = &self.snap;
             let frac = if snap.total_memory > 0 { snap.used_memory as f64 / snap.total_memory as f64 } else { 0.0 };
             ui.horizontal(|ui| {
@@ -597,7 +602,7 @@ impl App {
         };
 
         let mut decision: Option<bool> = None;
-        let modal = egui::Modal::new(Id::new("confirm")).show(ctx, |ui| {
+        let modal = egui::Modal::new(Id::unique("confirm")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading(title);
             ui.add_space(6.0);
@@ -658,13 +663,15 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         self.poll();
-        self.top_bar(ctx);
-        self.status_bar(ctx);
+        self.top_bar(ui);
+        self.status_bar(ui);
         match self.tab {
-            Tab::Startup => self.startup_tab(ctx),
-            Tab::Running => self.running_tab(ctx),
+            Tab::Startup => self.startup_tab(ui),
+            Tab::Running => self.running_tab(ui),
         }
         self.confirm_dialog(ctx);
         if self.status.is_some() {
