@@ -127,8 +127,20 @@ impl Monitor {
     }
 }
 
-/// All pids in `roots` plus every descendant, according to the snapshot.
-pub fn with_descendants(snap: &Snapshot, roots: &[u32]) -> Vec<u32> {
+/// All pids in `roots` plus every descendant that still belongs to the same app:
+/// same executable, or an executable inside `folder`. Descendants from elsewhere are
+/// left alone, so force-stopping a launcher such as Explorer or a terminal does not
+/// take down every program it ever started.
+pub fn with_descendants(snap: &Snapshot, roots: &[u32], exe: Option<&Path>, folder: Option<&Path>) -> Vec<u32> {
+    let exe_l = exe.map(|e| e.to_string_lossy().to_lowercase());
+    let same_app = |pid: u32| -> bool {
+        let Some(p) = snap.procs.iter().find(|p| p.pid == pid) else { return false };
+        let Some(pe) = &p.exe else { return false };
+        if exe_l.as_deref() == Some(pe.to_string_lossy().to_lowercase().as_str()) {
+            return true;
+        }
+        folder.map(|f| path_under(pe, f)).unwrap_or(false)
+    };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for p in &snap.procs {
         if let Some(pp) = p.parent {
@@ -142,7 +154,7 @@ pub fn with_descendants(snap: &Snapshot, roots: &[u32]) -> Vec<u32> {
             continue;
         }
         if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().copied());
+            stack.extend(kids.iter().copied().filter(|&k| same_app(k)));
         }
     }
     let mut v: Vec<u32> = seen.into_iter().collect();
@@ -204,7 +216,8 @@ pub fn force_stop(snap: &Snapshot, group: &AppGroup) -> Report {
         report.errors.push(format!("{} is a critical Windows process and will not be ended.", group.name));
         return report;
     }
-    for pid in with_descendants(snap, &group.pids) {
+    let folder = group.exe.as_deref().and_then(app_folder);
+    for pid in with_descendants(snap, &group.pids, group.exe.as_deref(), folder.as_deref()) {
         match kill_pid(pid) {
             Ok(()) => report.killed += 1,
             Err(e) => report.errors.push(e),
@@ -308,7 +321,7 @@ pub fn force_stop_and_disable(snap: &Snapshot, group: &AppGroup, items: &[Startu
             }
         }
     }
-    for pid in with_descendants(snap, &roots) {
+    for pid in with_descendants(snap, &roots, group.exe.as_deref(), folder.as_deref()) {
         if let Some(p) = snap.procs.iter().find(|p| p.pid == pid) {
             if is_protected(&p.name) {
                 continue;

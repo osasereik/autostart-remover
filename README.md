@@ -22,6 +22,15 @@ Microsoft and Windows components are hidden by default. Tick **Show Windows /
 Microsoft items** to see them, but be careful: turning off Windows services or
 tasks can break features.
 
+Click any column header to sort by it; click again to reverse. This works in both
+tables.
+
+Microsoft Defender's services are shown but locked, with the checkbox disabled.
+Defender is guarded by **Tamper Protection**, which blocks changes to it even from
+an administrator, by design. To change Defender, turn Tamper Protection off in
+Windows Security (Virus & threat protection > Manage settings) first, or install
+another antivirus so Windows moves Defender into passive mode.
+
 ## Running apps & memory
 
 The second tab lists running apps grouped by executable with process count, memory

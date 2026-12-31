@@ -63,7 +63,13 @@ pub fn scan() -> Result<Vec<StartupItem>, String> {
             .unwrap_or("status unknown");
 
         let is_windows = exe_path.as_deref().map(is_windows_path).unwrap_or(true);
+        let defender = is_defender(&name, &command);
         let mut details = format!("{start_label}, {running} · Service name: {name}");
+        if defender {
+            details.push_str(
+                "\nProtected by Microsoft Defender Tamper Protection: this cannot be changed here, by design, even as administrator. Turn Tamper Protection off in Windows Security (Virus & threat protection > Manage settings) first, or install another antivirus so Windows moves Defender into passive mode.",
+            );
+        }
         if !description.is_empty() && !description.starts_with('@') {
             details.push('\n');
             details.push_str(&description);
@@ -78,13 +84,33 @@ pub fn scan() -> Result<Vec<StartupItem>, String> {
             scope: Scope::AllUsers,
             location: name,
             enabled: start == 2,
-            can_toggle: true,
+            can_toggle: !defender,
             can_delete: false,
             is_windows,
             details,
         });
     }
     Ok(out)
+}
+
+/// True for Microsoft Defender's own services, which Tamper Protection guards. These
+/// cannot be reconfigured through the Service Control Manager or the registry, even by
+/// an administrator, so the UI locks them rather than failing on click.
+fn is_defender(name: &str, command: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "windefend",            // Microsoft Defender Antivirus Service
+        "wdnissvc",             // Defender Antivirus Network Inspection Service
+        "wdboot",
+        "wdfilter",
+        "wdnisdrv",
+        "sense",                // Defender for Endpoint
+        "mdcoresvc",            // Microsoft Defender Core Service
+        "webthreatdefsvc",
+        "webthreatdefusersvc",
+    ];
+    let n = name.to_lowercase();
+    NAMES.iter().any(|d| n == *d || n.starts_with(&format!("{d}_")))
+        || command.to_lowercase().contains(r"\windows defender\")
 }
 
 /// Resolve `@C:\path\file.dll,-123` resource strings to text when possible.
@@ -150,19 +176,45 @@ impl Drop for ServiceHandle {
     }
 }
 
+fn is_access_denied(e: &windows::core::Error) -> bool {
+    e.code().0 as u32 == 0x8007_0005
+}
+
 fn friendly(e: windows::core::Error) -> String {
-    if e.code().0 as u32 == 0x8007_0005 {
-        "Access denied. Changing services requires running as administrator.".into()
+    if is_access_denied(&e) {
+        if crate::elevation::is_elevated() {
+            "Access denied even as administrator: Windows protects this service (typical for Store-packaged apps, Defender and some drivers). Change it from the app's own settings or uninstall the app.".into()
+        } else {
+            "Access denied. Changing services requires running as administrator.".into()
+        }
     } else {
         format!("Service error: {e}")
     }
 }
 
 pub fn set_enabled(service_name: &str, enabled: bool) -> Result<(), String> {
-    let scm = ScmHandle::open(SC_MANAGER_CONNECT).map_err(friendly)?;
-    let svc = scm
-        .open_service(service_name, SERVICE_CHANGE_CONFIG)
-        .map_err(friendly)?;
+    if is_defender(service_name, "") {
+        return Err("Microsoft Defender is guarded by Tamper Protection and cannot be changed here, by design. Turn Tamper Protection off in Windows Security (Virus & threat protection > Manage settings) first, or install another antivirus so Windows moves Defender into passive mode.".into());
+    }
+    match set_enabled_scm(service_name, enabled) {
+        Ok(()) => Ok(()),
+        // Some services (Store-packaged apps) refuse SCM config changes even for
+        // administrators. Writing the Start value directly usually still works and
+        // takes effect at the next boot, which is all autostart needs.
+        Err(e) if is_access_denied(&e) => set_enabled_registry(service_name, enabled).map_err(|_| friendly(e)),
+        Err(e) => Err(friendly(e)),
+    }
+}
+
+fn set_enabled_registry(service_name: &str, enabled: bool) -> std::io::Result<()> {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(format!(r"{SERVICES_KEY}\{service_name}"), KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    key.set_value("Start", &(if enabled { 2u32 } else { 3u32 }))
+}
+
+fn set_enabled_scm(service_name: &str, enabled: bool) -> windows::core::Result<()> {
+    let scm = ScmHandle::open(SC_MANAGER_CONNECT)?;
+    let svc = scm.open_service(service_name, SERVICE_CHANGE_CONFIG)?;
     let start = if enabled { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
     unsafe {
         ChangeServiceConfigW(
@@ -179,7 +231,6 @@ pub fn set_enabled(service_name: &str, enabled: bool) -> Result<(), String> {
             PCWSTR::null(),
         )
     }
-    .map_err(friendly)
 }
 
 /// Ask a service to stop. Succeeds if it was already stopped.

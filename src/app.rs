@@ -13,6 +13,57 @@ enum Tab {
     Running,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupCol {
+    On,
+    Name,
+    Source,
+    Scope,
+    Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppCol {
+    App,
+    Processes,
+    Memory,
+    Cpu,
+    Path,
+}
+
+/// Which column a table is sorted by, and in which direction.
+#[derive(Clone, Copy)]
+struct Sort<C> {
+    col: C,
+    asc: bool,
+}
+
+impl<C: PartialEq + Copy> Sort<C> {
+    /// Click a header: flip direction if it's already the sort column, otherwise
+    /// switch to it with the given default direction.
+    fn click(&mut self, col: C, default_asc: bool) {
+        if self.col == col {
+            self.asc = !self.asc;
+        } else {
+            self.col = col;
+            self.asc = default_asc;
+        }
+    }
+}
+
+/// Draw a clickable column header with a sort arrow; returns true when clicked.
+fn sortable_header(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool {
+    let caption = if active {
+        format!("{label} {}", if asc { '\u{25B2}' } else { '\u{25BC}' })
+    } else {
+        label.to_string()
+    };
+    let text = RichText::new(caption).strong();
+    ui.add(egui::Button::new(text).frame(false).fill(Color32::TRANSPARENT))
+        .on_hover_text("Click to sort")
+        .clicked()
+}
+
 enum Pending {
     Delete(String),
     ForceStop(String),
@@ -37,6 +88,7 @@ pub struct App {
     source_filter: Option<Source>,
     show_windows: bool,
     selected: Option<String>,
+    startup_sort: Sort<StartupCol>,
 
     // Running apps tab
     snap: Snapshot,
@@ -44,6 +96,7 @@ pub struct App {
     proc_search: String,
     show_windows_procs: bool,
     selected_app: Option<String>,
+    app_sort: Sort<AppCol>,
 
     status: Option<Status>,
     confirm: Option<Pending>,
@@ -65,11 +118,13 @@ impl App {
             source_filter: None,
             show_windows: false,
             selected: None,
+            startup_sort: Sort { col: StartupCol::Name, asc: true },
             snap: Snapshot::default(),
             snap_rx,
             proc_search: String::new(),
             show_windows_procs: false,
             selected_app: None,
+            app_sort: Sort { col: AppCol::Memory, asc: false },
             status: None,
             confirm: None,
         };
@@ -136,7 +191,8 @@ impl App {
     }
 
     fn visible_items(&self) -> Vec<usize> {
-        self.items
+        let mut v: Vec<usize> = self
+            .items
             .iter()
             .enumerate()
             .filter(|(_, it)| {
@@ -145,12 +201,28 @@ impl App {
                     && it.matches(&self.search)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let s = self.startup_sort;
+        v.sort_by(|&a, &b| {
+            let (a, b) = (&self.items[a], &self.items[b]);
+            let ord = match s.col {
+                StartupCol::On => a.enabled.cmp(&b.enabled),
+                StartupCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                StartupCol::Source => a.source.label().cmp(b.source.label()),
+                StartupCol::Scope => a.scope.label().cmp(b.scope.label()),
+                StartupCol::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+            };
+            // Keep a stable, useful secondary ordering by name.
+            let ord = ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if s.asc { ord } else { ord.reverse() }
+        });
+        v
     }
 
     fn visible_groups(&self) -> Vec<usize> {
         let needle = self.proc_search.to_lowercase();
-        self.snap
+        let mut v: Vec<usize> = self
+            .snap
             .groups
             .iter()
             .enumerate()
@@ -161,7 +233,25 @@ impl App {
                         || g.key.contains(&needle))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let s = self.app_sort;
+        v.sort_by(|&a, &b| {
+            let (a, b) = (&self.snap.groups[a], &self.snap.groups[b]);
+            let ord = match s.col {
+                AppCol::App => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                AppCol::Processes => a.pids.len().cmp(&b.pids.len()),
+                AppCol::Memory => a.memory.cmp(&b.memory),
+                AppCol::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
+                AppCol::Path => {
+                    let pa = a.exe.as_ref().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let pb = b.exe.as_ref().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    pa.cmp(&pb)
+                }
+            };
+            let ord = ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if s.asc { ord } else { ord.reverse() }
+        });
+        v
     }
 
     // ----- UI -----------------------------------------------------------------
@@ -263,9 +353,11 @@ impl App {
 
             let mut toggle: Option<(usize, bool)> = None;
             let mut clicked: Option<String> = None;
+            let mut header_click: Option<StartupCol> = None;
             let row_h = 24.0;
             let items = &self.items;
             let selected = &self.selected;
+            let sort = self.startup_sort;
 
             TableBuilder::new(ui)
                 .striped(true)
@@ -278,11 +370,12 @@ impl App {
                 .column(Column::initial(100.0).at_least(80.0))
                 .column(Column::remainder().at_least(150.0).clip(true))
                 .header(24.0, |mut h| {
-                    h.col(|ui| { ui.strong("On"); });
-                    h.col(|ui| { ui.strong("Name"); });
-                    h.col(|ui| { ui.strong("Source"); });
-                    h.col(|ui| { ui.strong("Scope"); });
-                    h.col(|ui| { ui.strong("Command"); });
+                    let a = |c| sort.col == c;
+                    h.col(|ui| { if sortable_header(ui, "On", a(StartupCol::On), sort.asc) { header_click = Some(StartupCol::On); } });
+                    h.col(|ui| { if sortable_header(ui, "Name", a(StartupCol::Name), sort.asc) { header_click = Some(StartupCol::Name); } });
+                    h.col(|ui| { if sortable_header(ui, "Source", a(StartupCol::Source), sort.asc) { header_click = Some(StartupCol::Source); } });
+                    h.col(|ui| { if sortable_header(ui, "Scope", a(StartupCol::Scope), sort.asc) { header_click = Some(StartupCol::Scope); } });
+                    h.col(|ui| { if sortable_header(ui, "Command", a(StartupCol::Command), sort.asc) { header_click = Some(StartupCol::Command); } });
                 })
                 .body(|body| {
                     body.rows(row_h, visible.len(), |mut row| {
@@ -296,7 +389,12 @@ impl App {
                                 toggle = Some((idx, on));
                             }
                             if !it.can_toggle {
-                                resp.on_hover_text("This kind of entry cannot be switched off; delete it instead.");
+                                let tip = match it.source {
+                                    Source::Service => "Protected by Windows and cannot be changed here. Select the row for why.",
+                                    Source::RegistryRunOnce => "Runs only once; delete it instead of disabling.",
+                                    _ => "This entry cannot be switched off here. Select the row for details.",
+                                };
+                                resp.on_hover_text(tip);
                             }
                         });
                         row.col(|ui| {
@@ -318,6 +416,11 @@ impl App {
                     });
                 });
 
+            if let Some(col) = header_click {
+                // "On" groups by state, so enabled-first reads best; names/commands
+                // read best A to Z.
+                self.startup_sort.click(col, col == StartupCol::On);
+            }
             if let Some(id) = clicked {
                 self.selected = if self.selected.as_deref() == Some(id.as_str()) { None } else { Some(id) };
             }
@@ -465,6 +568,8 @@ impl App {
             let groups = &self.snap.groups;
             let selected = &self.selected_app;
             let mut clicked: Option<String> = None;
+            let mut header_click: Option<AppCol> = None;
+            let sort = self.app_sort;
 
             TableBuilder::new(ui)
                 .striped(true)
@@ -477,11 +582,12 @@ impl App {
                 .column(Column::initial(70.0).at_least(50.0))
                 .column(Column::remainder().at_least(150.0).clip(true))
                 .header(24.0, |mut h| {
-                    h.col(|ui| { ui.strong("App"); });
-                    h.col(|ui| { ui.strong("Processes"); });
-                    h.col(|ui| { ui.strong("Memory"); });
-                    h.col(|ui| { ui.strong("CPU"); });
-                    h.col(|ui| { ui.strong("Path"); });
+                    let a = |c| sort.col == c;
+                    h.col(|ui| { if sortable_header(ui, "App", a(AppCol::App), sort.asc) { header_click = Some(AppCol::App); } });
+                    h.col(|ui| { if sortable_header(ui, "Processes", a(AppCol::Processes), sort.asc) { header_click = Some(AppCol::Processes); } });
+                    h.col(|ui| { if sortable_header(ui, "Memory", a(AppCol::Memory), sort.asc) { header_click = Some(AppCol::Memory); } });
+                    h.col(|ui| { if sortable_header(ui, "CPU", a(AppCol::Cpu), sort.asc) { header_click = Some(AppCol::Cpu); } });
+                    h.col(|ui| { if sortable_header(ui, "Path", a(AppCol::Path), sort.asc) { header_click = Some(AppCol::Path); } });
                 })
                 .body(|body| {
                     body.rows(24.0, visible.len(), |mut row| {
@@ -507,6 +613,12 @@ impl App {
                     });
                 });
 
+            if let Some(col) = header_click {
+                // Text columns default to A to Z; the number columns to largest first,
+                // which is what you want when hunting a memory or CPU hog.
+                let default_asc = matches!(col, AppCol::App | AppCol::Path);
+                self.app_sort.click(col, default_asc);
+            }
             if let Some(k) = clicked {
                 self.selected_app = if self.selected_app.as_deref() == Some(k.as_str()) { None } else { Some(k) };
             }
