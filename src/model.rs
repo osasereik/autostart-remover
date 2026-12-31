@@ -1,6 +1,7 @@
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     RegistryRun,
     RegistryRunOnce,
@@ -8,16 +9,31 @@ pub enum Source {
     ScheduledTask,
     Service,
     StoreApp,
+    /// `Policies\Explorer\Run` keys set by group policy (or by software abusing them).
+    PolicyRun,
+    /// Active Setup per-user install stubs.
+    ActiveSetup,
+    /// Winlogon shell/userinit, AppInit DLLs, IFEO debuggers, browser helper objects.
+    SystemHook,
+    /// Permanent WMI event subscriptions.
+    Wmi,
+    /// Kernel and file-system drivers loaded at boot.
+    Driver,
 }
 
 impl Source {
-    pub const ALL: [Source; 6] = [
+    pub const ALL: [Source; 11] = [
         Source::RegistryRun,
         Source::RegistryRunOnce,
         Source::StartupFolder,
         Source::StoreApp,
         Source::ScheduledTask,
         Source::Service,
+        Source::PolicyRun,
+        Source::ActiveSetup,
+        Source::SystemHook,
+        Source::Wmi,
+        Source::Driver,
     ];
 
     pub fn label(self) -> &'static str {
@@ -28,6 +44,11 @@ impl Source {
             Source::ScheduledTask => "Scheduled task",
             Source::Service => "Service",
             Source::StoreApp => "Store app",
+            Source::PolicyRun => "Policy Run key",
+            Source::ActiveSetup => "Active Setup",
+            Source::SystemHook => "System hook",
+            Source::Wmi => "WMI subscription",
+            Source::Driver => "Driver",
         }
     }
 
@@ -39,11 +60,16 @@ impl Source {
             Source::ScheduledTask => "Task",
             Source::Service => "Service",
             Source::StoreApp => "Store app",
+            Source::PolicyRun => "Policy",
+            Source::ActiveSetup => "Active Setup",
+            Source::SystemHook => "Hook",
+            Source::Wmi => "WMI",
+            Source::Driver => "Driver",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     CurrentUser,
     AllUsers,
@@ -58,7 +84,7 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StartupItem {
     /// Stable identifier (source + location + name) used for selection.
     pub id: String,
@@ -80,6 +106,13 @@ pub struct StartupItem {
     pub is_windows: bool,
     /// Extra human-readable detail (trigger, description, start type ...).
     pub details: String,
+    /// Registry value name when it differs from the display name.
+    #[serde(default)]
+    pub reg_value: Option<String>,
+    /// True for entries in places legitimate software rarely uses (IFEO debuggers,
+    /// WMI consumers, a replaced Windows shell ...). Worth a second look.
+    #[serde(default)]
+    pub suspicious: bool,
 }
 
 impl StartupItem {
@@ -148,6 +181,41 @@ pub fn exe_from_command(cmd: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+/// Split a command line into (program, arguments) for APIs that want them apart.
+pub fn split_command(cmd: &str) -> (String, String) {
+    let cmd = expand_env(cmd.trim());
+    if let Some(rest) = cmd.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+        return (rest.to_string(), String::new());
+    }
+    match exe_from_command(&cmd) {
+        Some(p) => {
+            let exe = p.to_string_lossy().to_string();
+            // Arguments are whatever follows the executable's extension in the original text.
+            let lower = cmd.to_lowercase();
+            let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+            let args = match (!ext.is_empty()).then(|| lower.find(&ext)).flatten() {
+                Some(pos) => cmd[pos + ext.len()..].trim().to_string(),
+                None => cmd.split_once(char::is_whitespace).map(|(_, a)| a.trim().to_string()).unwrap_or_default(),
+            };
+            (exe, args)
+        }
+        None => (cmd, String::new()),
+    }
+}
+
+/// Make a string safe to use as a file or task name.
+pub fn sanitize_name(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() { "entry".into() } else { cleaned.chars().take(80).collect() }
+}
+
 /// Expand `%VAR%` style environment variables.
 pub fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -214,6 +282,25 @@ mod tests {
         assert_eq!(expand_env("%AUTOSTART_TEST_VAR%\\a.exe"), "X:\\dir\\a.exe");
         assert_eq!(expand_env("%NOPE_NOT_SET%\\a.exe"), "%NOPE_NOT_SET%\\a.exe");
         assert_eq!(expand_env("plain"), "plain");
+    }
+
+    #[test]
+    fn split_quoted_and_unquoted() {
+        assert_eq!(
+            split_command(r#""C:\Program Files\Foo\foo.exe" --tray -x"#),
+            (r"C:\Program Files\Foo\foo.exe".to_string(), "--tray -x".to_string())
+        );
+        assert_eq!(
+            split_command(r"C:\Tools\My App\app.exe /background"),
+            (r"C:\Tools\My App\app.exe".to_string(), "/background".to_string())
+        );
+        assert_eq!(split_command(r"C:\Tools\app.exe"), (r"C:\Tools\app.exe".to_string(), String::new()));
+    }
+
+    #[test]
+    fn names_are_sanitized() {
+        assert_eq!(sanitize_name(r#"a\b/c:d*e?f"g<h>i|j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize_name("  .. "), "entry");
     }
 
     #[test]

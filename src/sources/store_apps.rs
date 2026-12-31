@@ -104,6 +104,8 @@ pub fn scan() -> Vec<StartupItem> {
                 can_toggle,
                 can_delete: false,
                 is_windows,
+                reg_value: None,
+                suspicious: false,
                 details: format!("{state_label} · Package: {family} · Task: {task_id}"),
             });
         }

@@ -11,7 +11,8 @@ pub fn is_elevated() -> bool {
 pub fn relaunch_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = HSTRING::from(exe.as_os_str());
-    let h = unsafe { ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    // "--wait" makes the new copy wait for this one to release the single-instance lock.
+    let h = unsafe { ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), w!("--wait"), PCWSTR::null(), SW_SHOWNORMAL) };
     // Per the docs, values > 32 mean success.
     (h.0 as usize) > 32
 }

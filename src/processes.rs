@@ -184,9 +184,35 @@ fn describe(e: windows::core::Error, pid: u32) -> String {
     }
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(process: windows::Win32::Foundation::HANDLE) -> i32;
+    fn NtResumeProcess(process: windows::Win32::Foundation::HANDLE) -> i32;
+}
+
+/// Freeze (`suspend = true`) or thaw every thread of a process.
+pub fn set_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    if pid == std::process::id() {
+        return Err("Refusing to suspend this app".into());
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| describe(e, pid))?;
+        let status = if suspend { NtSuspendProcess(h) } else { NtResumeProcess(h) };
+        let _ = CloseHandle(h);
+        if status < 0 {
+            return Err(format!("PID {pid}: could not {} (status 0x{:08X})", if suspend { "suspend" } else { "resume" }, status as u32));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Report {
     pub killed: usize,
+    /// The startup entries that were switched off (for history and the blocklist).
+    pub disabled_items: Vec<StartupItem>,
     pub disabled: Vec<String>,
     pub stopped_services: Vec<String>,
     pub errors: Vec<String>,
@@ -261,10 +287,9 @@ fn path_under(p: &Path, dir: &Path) -> bool {
     p.starts_with(&d) && p[d.len()..].starts_with('\\')
 }
 
-/// Startup entries that belong to this app: same executable, or anything living in
-/// the app's install folder.
-pub fn related_startup_items<'a>(group: &AppGroup, items: &'a [StartupItem]) -> Vec<&'a StartupItem> {
-    let Some(exe) = &group.exe else { return Vec::new() };
+/// Startup entries that belong to the app at `exe`: same executable, or anything
+/// living in the app's install folder.
+pub fn related_to_exe<'a>(exe: &Path, items: &'a [StartupItem]) -> Vec<&'a StartupItem> {
     let folder = app_folder(exe);
     let exe_l = exe.to_string_lossy().to_lowercase();
     items
@@ -277,6 +302,13 @@ pub fn related_startup_items<'a>(group: &AppGroup, items: &'a [StartupItem]) -> 
             folder.as_deref().map(|f| path_under(p, f)).unwrap_or(false)
         })
         .collect()
+}
+
+pub fn related_startup_items<'a>(group: &AppGroup, items: &'a [StartupItem]) -> Vec<&'a StartupItem> {
+    match &group.exe {
+        Some(exe) => related_to_exe(exe, items),
+        None => Vec::new(),
+    }
 }
 
 /// Android-style "Force stop": end the app's processes (plus any sibling processes
@@ -302,7 +334,10 @@ pub fn force_stop_and_disable(snap: &Snapshot, group: &AppGroup, items: &[Startu
         }
         if it.enabled && it.can_toggle {
             match sources::set_enabled(it, false) {
-                Ok(()) => report.disabled.push(it.name.clone()),
+                Ok(()) => {
+                    report.disabled.push(it.name.clone());
+                    report.disabled_items.push(it.clone());
+                }
                 Err(e) => report.errors.push(format!("{}: {e}", it.name)),
             }
         }

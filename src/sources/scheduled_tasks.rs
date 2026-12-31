@@ -8,8 +8,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::TaskScheduler::{
-    IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
-    TASK_ENUM_HIDDEN, TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON,
+    IExecAction, ILogonTrigger, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
+    TASK_RUNLEVEL_LUA, TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -149,11 +150,13 @@ unsafe fn inspect(task: &IRegisteredTask) -> Option<StartupItem> {
         exe_path,
         source: Source::ScheduledTask,
         scope: Scope::AllUsers,
+        can_delete: is_managed(&path),
         location: path,
         enabled,
         can_toggle: true,
-        can_delete: false,
         is_windows,
+        reg_value: None,
+        suspicious: false,
         details,
     })
 }
@@ -173,6 +176,130 @@ pub fn set_enabled(task_path: &str, enabled: bool) -> Result<(), String> {
             format!("Task Scheduler error: {e}")
         }
     })
+}
+
+/// Folder that holds the tasks this app creates (delayed starts, its own autostart).
+pub const MANAGED_FOLDER: &str = "AutostartManager";
+/// Marker in a delayed task's description naming the entry it stands in for.
+pub const DELAY_MARKER: &str = "[delay-of:";
+
+pub fn is_managed(task_path: &str) -> bool {
+    task_path
+        .trim_start_matches('\\')
+        .to_lowercase()
+        .starts_with(&format!("{}\\", MANAGED_FOLDER.to_lowercase()))
+}
+
+/// For a delayed-start task, the id of the original startup entry.
+pub fn delay_origin(item: &StartupItem) -> Option<String> {
+    let start = item.details.find(DELAY_MARKER)? + DELAY_MARKER.len();
+    let end = item.details[start..].find(']')? + start;
+    Some(item.details[start..end].to_string())
+}
+
+pub struct NewTask<'a> {
+    pub name: &'a str,
+    pub exe: &'a str,
+    pub args: &'a str,
+    pub workdir: Option<&'a str>,
+    /// Minutes to wait after logon before starting; 0 for none.
+    pub delay_minutes: u32,
+    /// Run elevated without a UAC prompt. Creating such a task needs admin rights.
+    pub highest: bool,
+    pub description: &'a str,
+}
+
+fn current_user() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    match std::env::var("USERDOMAIN") {
+        Ok(d) if !d.is_empty() => format!("{d}\\{user}"),
+        _ => user,
+    }
+}
+
+fn task_error(e: windows::core::Error) -> String {
+    if e.code().0 as u32 == 0x8007_0005 {
+        "Access denied. This task change requires running as administrator.".into()
+    } else {
+        format!("Task Scheduler error: {e}")
+    }
+}
+
+/// Register (or replace) an at-logon task for the current user under
+/// `\AutostartManager`. Returns the full task path.
+pub fn create_logon_task(t: &NewTask) -> Result<String, String> {
+    with_com(|| unsafe {
+        let service = connect()?;
+        let root = service.GetFolder(&BSTR::from("\\"))?;
+        let def = service.NewTask(0)?;
+
+        let info = def.RegistrationInfo()?;
+        info.SetDescription(&BSTR::from(t.description))?;
+        info.SetAuthor(&BSTR::from("Autostart Manager"))?;
+
+        let user = current_user();
+        let principal = def.Principal()?;
+        principal.SetUserId(&BSTR::from(user.as_str()))?;
+        principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+        principal.SetRunLevel(if t.highest { TASK_RUNLEVEL_HIGHEST } else { TASK_RUNLEVEL_LUA })?;
+
+        let settings = def.Settings()?;
+        settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+        settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+        // PT0S = no time limit; the default would kill the app after 72 hours.
+        settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+
+        let trigger = def.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+        let logon: ILogonTrigger = trigger.cast()?;
+        logon.SetUserId(&BSTR::from(user.as_str()))?;
+        if t.delay_minutes > 0 {
+            logon.SetDelay(&BSTR::from(format!("PT{}M", t.delay_minutes)))?;
+        }
+
+        let action = def.Actions()?.Create(TASK_ACTION_EXEC)?;
+        let exec: IExecAction = action.cast()?;
+        exec.SetPath(&BSTR::from(t.exe))?;
+        if !t.args.is_empty() {
+            exec.SetArguments(&BSTR::from(t.args))?;
+        }
+        if let Some(dir) = t.workdir {
+            exec.SetWorkingDirectory(&BSTR::from(dir))?;
+        }
+
+        let rel = format!("{MANAGED_FOLDER}\\{}", t.name);
+        let empty = VARIANT::default();
+        root.RegisterTaskDefinition(
+            &BSTR::from(rel.as_str()),
+            &def,
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )?;
+        Ok(format!("\\{rel}"))
+    })
+    .map_err(task_error)
+}
+
+pub fn delete_task(task_path: &str) -> Result<(), String> {
+    with_com(|| unsafe {
+        let service = connect()?;
+        let (folder_path, name) = split_path(task_path);
+        let folder = service.GetFolder(&BSTR::from(folder_path))?;
+        folder.DeleteTask(&BSTR::from(name), 0)
+    })
+    .map_err(task_error)
+}
+
+pub fn task_exists(task_path: &str) -> bool {
+    with_com(|| unsafe {
+        let service = connect()?;
+        let (folder_path, name) = split_path(task_path);
+        let folder = service.GetFolder(&BSTR::from(folder_path))?;
+        folder.GetTask(&BSTR::from(name)).map(|_| ())
+    })
+    .is_ok()
 }
 
 fn bs(b: &BSTR) -> String {

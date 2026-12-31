@@ -74,6 +74,8 @@ pub fn scan() -> Vec<StartupItem> {
                 can_toggle: spec.source == Source::RegistryRun,
                 can_delete: true,
                 is_windows: false,
+                reg_value: None,
+                suspicious: false,
                 details: match spec.source {
                     Source::RegistryRunOnce => "Runs once at next logon, then Windows deletes the entry.".into(),
                     _ => String::new(),
@@ -84,25 +86,65 @@ pub fn scan() -> Vec<StartupItem> {
     out
 }
 
+/// Open the registry key an item lives in (`item.location` is `HKCU\...` or `HKLM\...`).
+fn open_item_key(item: &StartupItem, flags: u32) -> Result<RegKey, String> {
+    let (root, sub) = if let Some(sub) = item.location.strip_prefix("HKCU\\") {
+        (RegKey::predef(HKEY_CURRENT_USER), sub)
+    } else if let Some(sub) = item.location.strip_prefix("HKLM\\") {
+        (RegKey::predef(HKEY_LOCAL_MACHINE), sub)
+    } else {
+        return Err("Unexpected registry location".into());
+    };
+    root.open_subkey_with_flags(sub, flags | KEY_WOW64_64KEY)
+        .map_err(|e| approved::friendly(e, item.scope))
+}
+
+fn value_name(item: &StartupItem) -> &str {
+    item.reg_value.as_deref().unwrap_or(&item.name)
+}
+
+/// Raw type and bytes of the item's registry value, saved before a delete so it can
+/// be restored exactly.
+pub fn read_raw(item: &StartupItem) -> Result<(u32, Vec<u8>), String> {
+    let key = open_item_key(item, KEY_READ)?;
+    let v = key.get_raw_value(value_name(item)).map_err(|e| format!("Registry error: {e}"))?;
+    Ok((v.vtype as u32, v.bytes.to_vec()))
+}
+
+/// Put a deleted value back.
+pub fn restore_value(item: &StartupItem, vtype: u32, bytes: &[u8]) -> Result<(), String> {
+    let key = open_item_key(item, KEY_READ | KEY_WRITE)?;
+    let vtype = match vtype {
+        1 => REG_SZ,
+        2 => REG_EXPAND_SZ,
+        3 => REG_BINARY,
+        4 => REG_DWORD,
+        7 => REG_MULTI_SZ,
+        11 => REG_QWORD,
+        _ => REG_SZ,
+    };
+    key.set_raw_value(value_name(item), &RegValue { bytes: bytes.to_vec().into(), vtype })
+        .map_err(|e| approved::friendly(e, item.scope))
+}
+
 pub fn delete(item: &StartupItem) -> Result<(), String> {
-    let (root, hive_name) = hive(item.scope);
-    let sub = item
-        .location
-        .strip_prefix(&format!("{hive_name}\\"))
-        .ok_or_else(|| "Unexpected registry location".to_string())?;
-    let key = root
-        .open_subkey_with_flags(sub, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+    let key = open_item_key(item, KEY_READ | KEY_WRITE)?;
+    key.delete_value(value_name(item))
         .map_err(|e| approved::friendly(e, item.scope))?;
-    key.delete_value(&item.name)
-        .map_err(|e| approved::friendly(e, item.scope))?;
-    // Clean up the StartupApproved record too, so a re-added entry starts fresh.
-    let wow64 = item.location.to_lowercase().contains("wow6432node");
-    let approved_path = format!(
-        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{}",
-        if wow64 { "Run32" } else { "Run" }
-    );
-    if let Ok(k) = root.open_subkey_with_flags(&approved_path, KEY_WRITE | KEY_WOW64_64KEY) {
-        let _ = k.delete_value(&item.name);
+    if item.source == Source::RegistryRun {
+        // Clean up the StartupApproved record too, so a re-added entry starts fresh.
+        let root = match item.scope {
+            Scope::CurrentUser => RegKey::predef(HKEY_CURRENT_USER),
+            Scope::AllUsers => RegKey::predef(HKEY_LOCAL_MACHINE),
+        };
+        let wow64 = item.location.to_lowercase().contains("wow6432node");
+        let approved_path = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{}",
+            if wow64 { "Run32" } else { "Run" }
+        );
+        if let Ok(k) = root.open_subkey_with_flags(&approved_path, KEY_WRITE | KEY_WOW64_64KEY) {
+            let _ = k.delete_value(&item.name);
+        }
     }
     Ok(())
 }

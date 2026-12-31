@@ -2,9 +2,12 @@
 
 mod app;
 mod elevation;
+mod fileinfo;
+mod history;
 mod model;
 mod processes;
 mod sources;
+mod store;
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--list") {

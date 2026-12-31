@@ -5,10 +5,14 @@ use crate::model::{exe_from_command, expand_env, is_windows_path, Scope, Source,
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
-    QueryServiceStatus, ENUM_SERVICE_TYPE, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_AUTO_START,
-    SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR, SERVICE_NO_CHANGE,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    EnumServicesStatusExW, QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_TYPE,
+    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE,
+    SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR,
+    SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_WIN32,
 };
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -26,8 +30,13 @@ pub fn scan() -> Result<Vec<StartupItem>, String> {
         let Ok(key) = root.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else { continue };
         let svc_type: u32 = key.get_value("Type").unwrap_or(0);
         // 0x10 own process, 0x20 shared process, 0x40/0x50/0x60 per-user services.
-        // 0x1 / 0x2 are drivers; skip those.
+        // 0x1 kernel driver, 0x2 file-system driver, 0x8 recognizer driver.
         if svc_type & 0xF0 == 0 {
+            if svc_type & 0x0B != 0 {
+                if let Some(d) = driver_item(&name, &key) {
+                    out.push(d);
+                }
+            }
             continue;
         }
         let start: u32 = key.get_value("Start").unwrap_or(3);
@@ -87,10 +96,66 @@ pub fn scan() -> Result<Vec<StartupItem>, String> {
             can_toggle: !defender,
             can_delete: false,
             is_windows,
+            reg_value: None,
+            suspicious: false,
             details,
         });
     }
     Ok(out)
+}
+
+/// A driver that loads at boot (start type 0 boot, 1 system, 2 automatic). Shown for
+/// information only: disabling the wrong driver can stop Windows from booting.
+fn driver_item(name: &str, key: &RegKey) -> Option<StartupItem> {
+    let start: u32 = key.get_value("Start").unwrap_or(3);
+    if start > 2 {
+        return None;
+    }
+    let image: String = key.get_value("ImagePath").unwrap_or_default();
+    let command = if image.trim().is_empty() {
+        expand_env(&format!(r"%SystemRoot%\System32\drivers\{name}.sys"))
+    } else {
+        expand_env(&image)
+    };
+    let exe_path = exe_from_command(&command);
+    let (company, description) = exe_path
+        .as_deref()
+        .map(crate::fileinfo::version_strings)
+        .unwrap_or_default();
+    let display = key
+        .get_value::<String, _>("DisplayName")
+        .ok()
+        .map(|d| resolve_indirect(&d))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| if description.is_empty() { name.to_string() } else { description.clone() });
+    let when = match start {
+        0 => "Boot start (loaded by the boot loader)",
+        1 => "System start (loaded during kernel initialisation)",
+        _ => "Automatic start",
+    };
+    // Third-party drivers live in the Windows folder too, so the publisher decides.
+    let is_windows = company.is_empty() || company.to_lowercase().contains("microsoft");
+    let mut details = format!("{when} driver · Service name: {name}");
+    if !company.is_empty() {
+        details.push_str(&format!(" · {company}"));
+    }
+    details.push_str("\nDrivers are listed for information. Disabling one here is not offered because the wrong choice can leave Windows unable to boot; uninstall the owning program or use Device Manager instead.");
+    Some(StartupItem {
+        id: format!("drv|{name}"),
+        name: display,
+        command,
+        exe_path,
+        source: Source::Driver,
+        scope: Scope::AllUsers,
+        location: name.to_string(),
+        enabled: true,
+        can_toggle: false,
+        can_delete: false,
+        is_windows,
+        details,
+        reg_value: None,
+        suspicious: false,
+    })
 }
 
 /// True for Microsoft Defender's own services, which Tamper Protection guards. These
@@ -114,12 +179,34 @@ fn is_defender(name: &str, command: &str) -> bool {
 }
 
 /// Resolve `@C:\path\file.dll,-123` resource strings to text when possible.
+/// Results are cached for the life of the process: loading string resources is slow
+/// and the watcher rescans every couple of minutes.
 fn resolve_indirect(s: &str) -> String {
     if !s.starts_with('@') {
         return s.to_string();
     }
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(s).cloned()) {
+        return hit;
+    }
+    let resolved = resolve_indirect_uncached(s);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(s.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_indirect_uncached(s: &str) -> String {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
     let expanded = expand_env(s);
+    // Driver-package strings look like `@oem45.inf,%Key%;Fallback text`. The fallback
+    // is right there, and asking the shell to parse the INF is very slow.
+    if let Some((_, fallback)) = expanded.rsplit_once(';') {
+        if !fallback.trim().is_empty() {
+            return fallback.trim().to_string();
+        }
+    }
     let src = HSTRING::from(expanded.as_str());
     let mut buf = [0u16; 1024];
     let ok = unsafe { SHLoadIndirectString(PCWSTR(src.as_ptr()), &mut buf, None) }.is_ok();
@@ -127,12 +214,6 @@ fn resolve_indirect(s: &str) -> String {
         let out = crate::sources::startup_folder::wide_to_string(&buf);
         if !out.is_empty() {
             return out;
-        }
-    }
-    // Driver-package strings look like `@oem45.inf,%Key%;Fallback text`.
-    if let Some((_, fallback)) = expanded.rsplit_once(';') {
-        if !fallback.trim().is_empty() {
-            return fallback.trim().to_string();
         }
     }
     String::new()
@@ -253,4 +334,91 @@ pub fn stop(service_name: &str) -> Result<(), String> {
         })
     }
     .or_else(|e| if e.is_empty() { Ok(()) } else { Err(e) })
+}
+
+/// Start a service now. Succeeds if it is already running.
+pub fn start(service_name: &str) -> Result<(), String> {
+    let scm = ScmHandle::open(SC_MANAGER_CONNECT).map_err(friendly)?;
+    let svc = scm
+        .open_service(service_name, SERVICE_START | SERVICE_QUERY_STATUS)
+        .map_err(friendly)?;
+    match unsafe { StartServiceW(svc.0, None) } {
+        Ok(()) => Ok(()),
+        // ERROR_SERVICE_ALREADY_RUNNING
+        Err(e) if e.code().0 as u32 == 0x8007_0420 => Ok(()),
+        // ERROR_SERVICE_DISABLED
+        Err(e) if e.code().0 as u32 == 0x8007_0422 => {
+            Err("The service is set to Disabled. Enable it first, then start it.".into())
+        }
+        Err(e) => Err(friendly(e)),
+    }
+}
+
+/// Whether a service is running right now (None when it cannot be queried).
+pub fn is_running(service_name: &str) -> Option<bool> {
+    ScmHandle::open(SC_MANAGER_CONNECT).ok()?.is_running(service_name)
+}
+
+#[derive(Clone, Debug)]
+pub struct RunningService {
+    pub name: String,
+    pub display: String,
+}
+
+/// Running services grouped by the process that hosts them. This is what tells you
+/// which services live inside each svchost.exe.
+pub fn running_by_pid() -> HashMap<u32, Vec<RunningService>> {
+    let mut map: HashMap<u32, Vec<RunningService>> = HashMap::new();
+    let Ok(scm) = ScmHandle::open(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE) else { return map };
+    unsafe {
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let _ = EnumServicesStatusExW(
+            scm.0,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            None,
+            &mut needed,
+            &mut count,
+            None,
+            PCWSTR::null(),
+        );
+        if needed == 0 {
+            return map;
+        }
+        // u64 backing store keeps the returned structs correctly aligned.
+        let mut buf = vec![0u64; (needed as usize + 4096) / 8 + 1];
+        let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
+        if EnumServicesStatusExW(
+            scm.0,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            Some(bytes),
+            &mut needed,
+            &mut count,
+            None,
+            PCWSTR::null(),
+        )
+        .is_err()
+        {
+            return map;
+        }
+        let entries = std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, count as usize);
+        for e in entries {
+            let pid = e.ServiceStatusProcess.dwProcessId;
+            if pid == 0 {
+                continue;
+            }
+            map.entry(pid).or_default().push(RunningService {
+                name: e.lpServiceName.to_string().unwrap_or_default(),
+                display: e.lpDisplayName.to_string().unwrap_or_default(),
+            });
+        }
+    }
+    for v in map.values_mut() {
+        v.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
+    }
+    map
 }

@@ -1,703 +1,754 @@
+//! Application state, background polling, and every action that changes the system.
+//! The per-tab drawing code lives in `ui/`.
+
 use crate::elevation;
-use crate::model::{Source, StartupItem};
+use crate::fileinfo::{self, FileInfo};
+use crate::history::{Action, Backup, History};
+use crate::installer;
+use crate::instance;
+use crate::model::{sanitize_name, split_command, Source, StartupItem};
+use crate::notify;
 use crate::processes::{self, AppGroup, Snapshot};
-use crate::sources::{self, Scan};
-use eframe::egui::{self, Align, Color32, Id, Layout, RichText};
-use egui_extras::{Column, TableBuilder};
+use crate::sources::{self, scheduled_tasks, services};
+use crate::store::{self, watch_key, Settings, StartMode};
+use crate::tray::{Tray, TrayCmd};
+use crate::ui::{self, Sort};
+use crate::watcher::{Outcome, Scanner, Shared};
+use eframe::egui::{self, Align, Layout, RichText};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Tab {
     Startup,
     Running,
+    Activity,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StartupCol {
+pub enum StartupCol {
     On,
     Name,
+    Publisher,
     Source,
     Scope,
     Command,
 }
 
+impl StartupCol {
+    const ALL: [(StartupCol, &'static str); 6] = [
+        (StartupCol::On, "On"),
+        (StartupCol::Name, "Name"),
+        (StartupCol::Publisher, "Publisher"),
+        (StartupCol::Source, "Source"),
+        (StartupCol::Scope, "Scope"),
+        (StartupCol::Command, "Command"),
+    ];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(c, _)| *c == self).map(|(_, n)| *n).unwrap_or("Name")
+    }
+    fn from_name(s: &str) -> Self {
+        Self::ALL.iter().find(|(_, n)| *n == s).map(|(c, _)| *c).unwrap_or(StartupCol::Name)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AppCol {
+pub enum AppCol {
     App,
+    Publisher,
     Processes,
     Memory,
     Cpu,
     Path,
 }
 
-/// Which column a table is sorted by, and in which direction.
-#[derive(Clone, Copy)]
-struct Sort<C> {
-    col: C,
-    asc: bool,
-}
-
-impl<C: PartialEq + Copy> Sort<C> {
-    /// Click a header: flip direction if it's already the sort column, otherwise
-    /// switch to it with the given default direction.
-    fn click(&mut self, col: C, default_asc: bool) {
-        if self.col == col {
-            self.asc = !self.asc;
-        } else {
-            self.col = col;
-            self.asc = default_asc;
-        }
+impl AppCol {
+    const ALL: [(AppCol, &'static str); 6] = [
+        (AppCol::App, "App"),
+        (AppCol::Publisher, "Publisher"),
+        (AppCol::Processes, "Processes"),
+        (AppCol::Memory, "Memory"),
+        (AppCol::Cpu, "CPU"),
+        (AppCol::Path, "Path"),
+    ];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(c, _)| *c == self).map(|(_, n)| *n).unwrap_or("Memory")
+    }
+    fn from_name(s: &str) -> Self {
+        Self::ALL.iter().find(|(_, n)| *n == s).map(|(c, _)| *c).unwrap_or(AppCol::Memory)
     }
 }
 
-/// Draw a clickable column header with a sort arrow; returns true when clicked.
-fn sortable_header(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool {
-    let caption = if active {
-        format!("{label} {}", if asc { '\u{25B2}' } else { '\u{25BC}' })
-    } else {
-        label.to_string()
-    };
-    let text = RichText::new(caption).strong();
-    ui.add(egui::Button::new(text).frame(false).fill(Color32::TRANSPARENT))
-        .on_hover_text("Click to sort")
-        .clicked()
-}
-
-enum Pending {
-    Delete(String),
+pub enum Pending {
+    Delete(Vec<String>),
     ForceStop(String),
     ForceStopDisable(String),
+    KillPid(u32, String),
+    Uninstall,
+    ClearHistory,
 }
 
-struct Status {
-    text: String,
-    error: bool,
-    at: Instant,
+pub struct Status {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Info,
+    Warning,
+    Error,
+}
+
+pub struct Alert {
+    pub time: String,
+    pub kind: AlertKind,
+    pub title: String,
+    pub text: String,
+}
+
+/// What we know about a file on disk, plus its icon uploaded as a texture.
+pub struct FileEntry {
+    pub info: Option<FileInfo>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+/// How long memory readings are kept for the charts.
+pub const HISTORY_SECS: f32 = 300.0;
 
 pub struct App {
-    tab: Tab,
-    elevated: bool,
+    pub tab: Tab,
+    pub elevated: bool,
+    pub shared: Arc<Mutex<Shared>>,
+    pub settings: Settings,
+    saved_settings: Settings,
+    pub history: History,
+    pub alerts: Vec<Alert>,
+    pub unread_alerts: usize,
 
     // Startup tab
-    items: Vec<StartupItem>,
-    scan_rx: Option<Receiver<Scan>>,
-    warnings: Vec<String>,
-    search: String,
-    source_filter: Option<Source>,
-    show_windows: bool,
-    selected: Option<String>,
-    startup_sort: Sort<StartupCol>,
+    pub items: Vec<StartupItem>,
+    pub scanner: Scanner,
+    pub warnings: Vec<String>,
+    pub search: String,
+    /// Selected item ids, in the order they were picked.
+    pub selection: Vec<String>,
+    pub anchor: Option<String>,
+    pub startup_sort: Sort<StartupCol>,
+
+    pub files: HashMap<PathBuf, FileEntry>,
+    file_worker: fileinfo::Worker,
 
     // Running apps tab
-    snap: Snapshot,
+    pub snap: Snapshot,
     snap_rx: Receiver<Snapshot>,
-    proc_search: String,
-    show_windows_procs: bool,
-    selected_app: Option<String>,
-    app_sort: Sort<AppCol>,
+    monitor_interval_ms: Arc<AtomicU64>,
+    pub proc_search: String,
+    pub selected_app: Option<String>,
+    pub app_sort: Sort<AppCol>,
+    /// Processes this session froze, so the UI can offer "Resume".
+    pub suspended: HashSet<u32>,
+    pub services_by_pid: HashMap<u32, Vec<services::RunningService>>,
+    services_at: Option<Instant>,
+    pub sys_hist: VecDeque<(Instant, f64)>,
+    pub app_hist: HashMap<String, VecDeque<(Instant, u64)>>,
+    alert_cooldown: HashMap<String, Instant>,
 
-    status: Option<Status>,
-    confirm: Option<Pending>,
+    pub status: Option<Status>,
+    pub confirm: Option<Pending>,
+    tray: Option<Tray>,
+    window_hidden: bool,
+    tray_notice_shown: bool,
+    /// Kept so the single-instance mutex lives as long as the app.
+    _instance: Option<instance::Guard>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        cc.egui_ctx.all_styles_mut(|s| s.spacing.item_spacing = egui::vec2(8.0, 6.0));
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, guard: Option<instance::Guard>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.all_styles_mut(|s| s.spacing.item_spacing = egui::vec2(8.0, 6.0));
 
-        let snap_rx = spawn_monitor(cc.egui_ctx.clone());
-        let mut app = Self {
+        let shared = Arc::new(Mutex::new(Shared::load()));
+        let mut settings = shared.lock().unwrap().settings.clone();
+        // Trust what is really configured over what the settings file remembers.
+        settings.start_mode = installer::current_start_mode();
+        shared.lock().unwrap().settings = settings.clone();
+
+        let wake = ctx.clone();
+        let scanner = Scanner::spawn(shared.clone(), move || wake.request_repaint());
+        let wake = ctx.clone();
+        let file_worker = fileinfo::Worker::spawn(move || wake.request_repaint());
+        let monitor_interval_ms = Arc::new(AtomicU64::new(2000));
+        let snap_rx = spawn_monitor(ctx.clone(), monitor_interval_ms.clone());
+
+        let wake = ctx.clone();
+        let tray = Tray::create(move |cmd| {
+            if cmd == TrayCmd::Open {
+                instance::show_own_window();
+            }
+            wake.request_repaint();
+        });
+
+        // A second launch of the app asks this one to come forward.
+        let wake = ctx.clone();
+        instance::listen(instance::SHOW_EVENT, move || {
+            instance::show_own_window();
+            wake.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            wake.send_viewport_cmd(egui::ViewportCommand::Focus);
+            wake.request_repaint();
+        });
+        // The uninstaller asks a running copy to exit so its files can be removed.
+        instance::listen(instance::QUIT_EVENT, || std::process::exit(0));
+
+        Self {
             tab: Tab::Startup,
             elevated: elevation::is_elevated(),
+            startup_sort: Sort { col: StartupCol::from_name(&settings.startup_sort.0), asc: settings.startup_sort.1 },
+            app_sort: Sort { col: AppCol::from_name(&settings.app_sort.0), asc: settings.app_sort.1 },
+            saved_settings: settings.clone(),
+            settings,
+            shared,
+            history: History::load(),
+            alerts: Vec::new(),
+            unread_alerts: 0,
             items: Vec::new(),
-            scan_rx: None,
+            scanner,
             warnings: Vec::new(),
             search: String::new(),
-            source_filter: None,
-            show_windows: false,
-            selected: None,
-            startup_sort: Sort { col: StartupCol::Name, asc: true },
+            selection: Vec::new(),
+            anchor: None,
+            files: HashMap::new(),
+            file_worker,
             snap: Snapshot::default(),
             snap_rx,
+            monitor_interval_ms,
             proc_search: String::new(),
-            show_windows_procs: false,
             selected_app: None,
-            app_sort: Sort { col: AppCol::Memory, asc: false },
+            suspended: HashSet::new(),
+            services_by_pid: HashMap::new(),
+            services_at: None,
+            sys_hist: VecDeque::new(),
+            app_hist: HashMap::new(),
+            alert_cooldown: HashMap::new(),
             status: None,
             confirm: None,
-        };
-        app.start_scan(&cc.egui_ctx);
-        app
-    }
-
-    fn start_scan(&mut self, ctx: &egui::Context) {
-        if self.scan_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let scan = sources::scan_all();
-            let _ = tx.send(scan);
-            ctx.request_repaint();
-        });
-        self.scan_rx = Some(rx);
-    }
-
-    fn poll(&mut self) {
-        if let Some(rx) = &self.scan_rx {
-            if let Ok(scan) = rx.try_recv() {
-                self.items = scan.items;
-                self.warnings = scan.warnings;
-                self.scan_rx = None;
-                if let Some(sel) = &self.selected {
-                    if !self.items.iter().any(|i| &i.id == sel) {
-                        self.selected = None;
-                    }
-                }
-            }
-        }
-        while let Ok(snap) = self.snap_rx.try_recv() {
-            self.snap = snap;
+            tray,
+            window_hidden: start_hidden,
+            tray_notice_shown: false,
+            _instance: guard,
         }
     }
 
-    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+    // ----- small accessors ----------------------------------------------------
+
+    pub fn set_status(&mut self, text: impl Into<String>, error: bool) {
         self.status = Some(Status { text: text.into(), error, at: Instant::now() });
     }
 
-    fn item(&self, id: &str) -> Option<&StartupItem> {
+    pub fn item(&self, id: &str) -> Option<&StartupItem> {
         self.items.iter().find(|i| i.id == id)
     }
 
-    fn group(&self, key: &str) -> Option<&AppGroup> {
+    pub fn group(&self, key: &str) -> Option<&AppGroup> {
         self.snap.groups.iter().find(|g| g.key == key)
     }
 
-    fn toggle_item(&mut self, idx: usize, enabled: bool) {
-        let item = self.items[idx].clone();
-        match sources::set_enabled(&item, enabled) {
-            Ok(()) => {
-                self.items[idx].enabled = enabled;
-                self.set_status(
-                    format!("{} {}", if enabled { "Enabled" } else { "Disabled" }, item.name),
-                    false,
+    pub fn file(&self, path: Option<&PathBuf>) -> Option<&FileEntry> {
+        self.files.get(path?)
+    }
+
+    pub fn file_info(&self, path: Option<&PathBuf>) -> Option<&FileInfo> {
+        self.file(path)?.info.as_ref()
+    }
+
+    pub fn is_blocked(&self, item: &StartupItem) -> bool {
+        self.shared.lock().unwrap().blocklist.contains(&watch_key(item))
+    }
+
+    pub fn blocklist_len(&self) -> usize {
+        self.shared.lock().unwrap().blocklist.len()
+    }
+
+    pub fn clear_blocklist(&mut self) {
+        let mut sh = self.shared.lock().unwrap();
+        sh.blocklist.clear();
+        store::save(store::BLOCKLIST_FILE, &sh.blocklist);
+    }
+
+    /// An entry worth a second look: an odd location, a bad signature or a target
+    /// that no longer exists.
+    pub fn needs_attention(&self, it: &StartupItem) -> bool {
+        it.suspicious
+            || self
+                .file_info(it.exe_path.as_ref())
+                .map(|f| f.signature.needs_attention())
+                .unwrap_or(false)
+    }
+
+    pub fn request_scan(&mut self) {
+        self.scanner.scan_now();
+    }
+
+    fn alert(&mut self, kind: AlertKind, title: impl Into<String>, text: impl Into<String>) {
+        let (title, text) = (title.into(), text.into());
+        if self.settings.toasts {
+            notify::toast(&title, &text);
+        }
+        self.alerts.push(Alert { time: crate::history::now_text(), kind, title, text });
+        if self.alerts.len() > 200 {
+            self.alerts.remove(0);
+        }
+        if self.tab != Tab::Activity || self.window_hidden {
+            self.unread_alerts += 1;
+        }
+    }
+
+    // ----- background polling -------------------------------------------------
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(outcome) = self.scanner.rx.try_recv() {
+            self.apply_outcome(outcome);
+        }
+        let mut got_snapshot = false;
+        while let Ok(snap) = self.snap_rx.try_recv() {
+            self.snap = snap;
+            got_snapshot = true;
+        }
+        if got_snapshot {
+            self.on_snapshot();
+        }
+        while let Ok((path, info)) = self.file_worker.rx.try_recv() {
+            let texture = info.icon.as_ref().map(|icon| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
+                ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)
+            });
+            self.files.insert(path, FileEntry { info: Some(info), texture });
+        }
+
+        let cmds: Vec<TrayCmd> = self.tray.as_ref().map(|t| t.rx.try_iter().collect()).unwrap_or_default();
+        for cmd in cmds {
+            match cmd {
+                TrayCmd::Open => self.show_window(ctx),
+                TrayCmd::ScanNow => self.request_scan(),
+                TrayCmd::Quit => self.quit(),
+            }
+        }
+
+        // The process monitor runs fast only while someone is looking at it.
+        let interval = if self.window_hidden {
+            15_000
+        } else if self.tab == Tab::Running {
+            2_000
+        } else {
+            5_000
+        };
+        self.monitor_interval_ms.store(interval, Ordering::Relaxed);
+    }
+
+    fn apply_outcome(&mut self, outcome: Outcome) {
+        self.items = outcome.scan.items;
+        self.warnings = outcome.scan.warnings;
+        self.selection.retain(|id| self.items.iter().any(|i| &i.id == id));
+
+        for it in outcome.new_items {
+            self.history.record(Action::NewEntry, &it, None, "Appeared since the last scan");
+            self.alert(
+                AlertKind::Warning,
+                "New startup entry",
+                format!("{} was added to startup ({}).", it.name, it.source.label()),
+            );
+        }
+        for (it, result) in outcome.redisabled {
+            match result {
+                Ok(()) => {
+                    self.history.record(Action::AutoRedisabled, &it, None, "It had switched itself back on");
+                    self.alert(
+                        AlertKind::Info,
+                        "Startup entry switched off again",
+                        format!("{} turned itself back on and was disabled again.", it.name),
+                    );
+                }
+                Err(e) => self.alert(
+                    AlertKind::Error,
+                    "Could not keep an entry disabled",
+                    format!("{} turned itself back on: {e}", it.name),
+                ),
+            }
+        }
+        self.request_file_info();
+    }
+
+    /// Queue publisher, signature and icon lookups for files not seen yet.
+    fn request_file_info(&mut self) {
+        let mut wanted: Vec<(bool, PathBuf)> = Vec::new();
+        for it in &self.items {
+            if let Some(p) = &it.exe_path {
+                // Relative guesses ("U", "/UserInstall") are not real files.
+                if p.is_absolute() && !self.files.contains_key(p) {
+                    wanted.push((it.is_windows, p.clone()));
+                }
+            }
+        }
+        for g in &self.snap.groups {
+            if let Some(p) = &g.exe {
+                if !self.files.contains_key(p) {
+                    wanted.push((g.is_windows, p.clone()));
+                }
+            }
+        }
+        // Third-party files first: they are what is on screen by default.
+        wanted.sort_by_key(|(is_windows, _)| *is_windows);
+        for (_, p) in wanted {
+            if !self.files.contains_key(&p) {
+                self.files.insert(p.clone(), FileEntry { info: None, texture: None });
+                self.file_worker.request(p);
+            }
+        }
+    }
+
+    fn on_snapshot(&mut self) {
+        let now = Instant::now();
+        let keep = Duration::from_secs_f32(HISTORY_SECS + 30.0);
+        if self.snap.total_memory > 0 {
+            let pct = self.snap.used_memory as f64 / self.snap.total_memory as f64 * 100.0;
+            self.sys_hist.push_back((now, pct));
+        }
+        while self.sys_hist.front().map_or(false, |(t, _)| now.duration_since(*t) > keep) {
+            self.sys_hist.pop_front();
+        }
+        for g in &self.snap.groups {
+            let h = self.app_hist.entry(g.key.clone()).or_default();
+            h.push_back((now, g.memory));
+            while h.front().map_or(false, |(t, _)| now.duration_since(*t) > keep) {
+                h.pop_front();
+            }
+        }
+        let alive: HashSet<&str> = self.snap.groups.iter().map(|g| g.key.as_str()).collect();
+        self.app_hist.retain(|k, _| alive.contains(k.as_str()));
+        let pids: HashSet<u32> = self.snap.procs.iter().map(|p| p.pid).collect();
+        self.suspended.retain(|p| pids.contains(p));
+
+        self.check_memory_alerts(now);
+        self.request_file_info();
+    }
+
+    fn check_memory_alerts(&mut self, now: Instant) {
+        let cooled = |map: &HashMap<String, Instant>, key: &str, mins: u64| {
+            map.get(key).map_or(true, |t| now.duration_since(*t) > Duration::from_secs(mins * 60))
+        };
+        if self.settings.mem_alert && self.snap.total_memory > 0 {
+            let pct = self.snap.used_memory as f64 / self.snap.total_memory as f64 * 100.0;
+            if pct >= self.settings.mem_alert_percent as f64 && cooled(&self.alert_cooldown, "system", 10) {
+                self.alert_cooldown.insert("system".into(), now);
+                let top = self.snap.groups.iter().max_by_key(|g| g.memory);
+                let hog = top
+                    .map(|g| format!(" Biggest user: {} at {}.", g.name, processes::fmt_bytes(g.memory)))
+                    .unwrap_or_default();
+                self.alert(
+                    AlertKind::Warning,
+                    "Memory is running low",
+                    format!("{pct:.0}% of memory is in use (limit {}%).{hog}", self.settings.mem_alert_percent),
                 );
             }
-            Err(e) => self.set_status(format!("{}: {e}", item.name), true),
+        }
+        if self.settings.app_alert {
+            let limit = self.settings.app_alert_mb as u64 * 1024 * 1024;
+            let over: Vec<(String, String, u64)> = self
+                .snap
+                .groups
+                .iter()
+                .filter(|g| g.memory >= limit && cooled(&self.alert_cooldown, &g.key, 30))
+                .map(|g| (g.key.clone(), g.name.clone(), g.memory))
+                .collect();
+            for (key, name, mem) in over {
+                self.alert_cooldown.insert(key, now);
+                self.alert(
+                    AlertKind::Warning,
+                    "App using a lot of memory",
+                    format!("{name} is using {} (limit {} MB).", processes::fmt_bytes(mem), self.settings.app_alert_mb),
+                );
+            }
         }
     }
 
-    fn visible_items(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                (self.show_windows || !it.is_windows)
-                    && self.source_filter.map_or(true, |s| s == it.source)
-                    && it.matches(&self.search)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let s = self.startup_sort;
-        v.sort_by(|&a, &b| {
-            let (a, b) = (&self.items[a], &self.items[b]);
-            let ord = match s.col {
-                StartupCol::On => a.enabled.cmp(&b.enabled),
-                StartupCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                StartupCol::Source => a.source.label().cmp(b.source.label()),
-                StartupCol::Scope => a.scope.label().cmp(b.scope.label()),
-                StartupCol::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
-            };
-            // Keep a stable, useful secondary ordering by name.
-            let ord = ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            if s.asc { ord } else { ord.reverse() }
-        });
-        v
+    /// Services grouped by hosting process, refreshed at most every few seconds.
+    pub fn refresh_services(&mut self) {
+        if self.services_at.map_or(true, |t| t.elapsed() > Duration::from_secs(4)) {
+            self.services_by_pid = services::running_by_pid();
+            self.services_at = Some(Instant::now());
+        }
     }
 
-    fn visible_groups(&self) -> Vec<usize> {
-        let needle = self.proc_search.to_lowercase();
-        let mut v: Vec<usize> = self
-            .snap
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| {
-                (self.show_windows_procs || !g.is_windows)
-                    && (needle.is_empty()
-                        || g.name.to_lowercase().contains(&needle)
-                        || g.key.contains(&needle))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let s = self.app_sort;
-        v.sort_by(|&a, &b| {
-            let (a, b) = (&self.snap.groups[a], &self.snap.groups[b]);
-            let ord = match s.col {
-                AppCol::App => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                AppCol::Processes => a.pids.len().cmp(&b.pids.len()),
-                AppCol::Memory => a.memory.cmp(&b.memory),
-                AppCol::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
-                AppCol::Path => {
-                    let pa = a.exe.as_ref().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    let pb = b.exe.as_ref().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    pa.cmp(&pb)
-                }
-            };
-            let ord = ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            if s.asc { ord } else { ord.reverse() }
-        });
-        v
+    // ----- window, tray, lifetime ---------------------------------------------
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden = false;
+        instance::show_own_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
-    // ----- UI -----------------------------------------------------------------
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("Autostart Manager");
-                ui.add_space(16.0);
-                ui.selectable_value(&mut self.tab, Tab::Startup, "  Startup items  ");
-                ui.selectable_value(&mut self.tab, Tab::Running, "  Running apps & memory  ");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.elevated {
-                        ui.label(RichText::new("Administrator").color(Color32::from_rgb(120, 200, 120)));
-                    } else {
-                        if ui.button("Relaunch as administrator").clicked() {
-                            if elevation::relaunch_as_admin() {
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            } else {
-                                self.set_status("Elevation was cancelled or failed.", true);
-                            }
-                        }
-                        ui.label(
-                            RichText::new("Not elevated: all-users entries, services and other users' processes are read-only")
-                                .color(Color32::from_rgb(230, 180, 80)),
-                        );
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(s) = &self.status {
-                    if s.at.elapsed() > Duration::from_secs(12) {
-                        self.status = None;
-                    } else {
-                        let color = if s.error { Color32::from_rgb(255, 120, 120) } else { Color32::from_rgb(150, 210, 150) };
-                        ui.label(RichText::new(&s.text).color(color));
-                    }
-                }
-                if self.status.is_none() {
-                    for w in &self.warnings {
-                        ui.label(RichText::new(w).color(Color32::from_rgb(230, 180, 80)));
-                    }
-                    if self.warnings.is_empty() {
-                        ui.label(RichText::new("Ready").weak());
-                    }
-                }
-            });
-        });
-    }
-
-    fn startup_tab(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        let selected_id = self.selected.clone();
-        if let Some(id) = selected_id.as_deref() {
-            if self.item(id).is_some() {
-                egui::Panel::right("details")
-                    .resizable(true)
-                    .default_size(360.0)
-                    .min_size(260.0)
-                    .show(ui, |ui| self.item_details(ui, id));
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.window_hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if !self.tray_notice_shown {
+            self.tray_notice_shown = true;
+            if self.settings.toasts {
+                notify::toast(
+                    "Autostart Manager is still running",
+                    "It keeps watching startup entries from the tray. Right-click the tray icon to quit.",
+                );
             }
         }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let scanning = self.scan_rx.is_some();
-                if ui.add_enabled(!scanning, egui::Button::new("⟳ Refresh")).clicked() {
-                    self.start_scan(ctx);
-                }
-                if scanning {
-                    ui.spinner();
-                    ui.label("Scanning registry, startup folders, scheduled tasks and services…");
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search name, command or location").desired_width(260.0));
-                egui::ComboBox::from_id_salt("source_filter")
-                    .selected_text(self.source_filter.map_or("All sources", Source::label))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.source_filter, None, "All sources");
-                        for s in Source::ALL {
-                            ui.selectable_value(&mut self.source_filter, Some(s), s.label());
-                        }
-                    });
-                ui.checkbox(&mut self.show_windows, "Show Windows / Microsoft items")
-                    .on_hover_text("Microsoft scheduled tasks and Windows services are hidden by default. Turning them off can break Windows features.");
-            });
-
-            let visible = self.visible_items();
-            let enabled_count = visible.iter().filter(|&&i| self.items[i].enabled).count();
-            ui.label(RichText::new(format!("{} items shown, {} enabled, {} hidden", visible.len(), enabled_count, self.items.len() - visible.len())).weak());
-            ui.separator();
-
-            let mut toggle: Option<(usize, bool)> = None;
-            let mut clicked: Option<String> = None;
-            let mut header_click: Option<StartupCol> = None;
-            let row_h = 24.0;
-            let items = &self.items;
-            let selected = &self.selected;
-            let sort = self.startup_sort;
-
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .sense(egui::Sense::click())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::exact(28.0))
-                .column(Column::initial(240.0).at_least(120.0).clip(true))
-                .column(Column::initial(110.0).at_least(80.0))
-                .column(Column::initial(100.0).at_least(80.0))
-                .column(Column::remainder().at_least(150.0).clip(true))
-                .header(24.0, |mut h| {
-                    let a = |c| sort.col == c;
-                    h.col(|ui| { if sortable_header(ui, "On", a(StartupCol::On), sort.asc) { header_click = Some(StartupCol::On); } });
-                    h.col(|ui| { if sortable_header(ui, "Name", a(StartupCol::Name), sort.asc) { header_click = Some(StartupCol::Name); } });
-                    h.col(|ui| { if sortable_header(ui, "Source", a(StartupCol::Source), sort.asc) { header_click = Some(StartupCol::Source); } });
-                    h.col(|ui| { if sortable_header(ui, "Scope", a(StartupCol::Scope), sort.asc) { header_click = Some(StartupCol::Scope); } });
-                    h.col(|ui| { if sortable_header(ui, "Command", a(StartupCol::Command), sort.asc) { header_click = Some(StartupCol::Command); } });
-                })
-                .body(|body| {
-                    body.rows(row_h, visible.len(), |mut row| {
-                        let idx = visible[row.index()];
-                        let it = &items[idx];
-                        row.set_selected(selected.as_deref() == Some(it.id.as_str()));
-                        row.col(|ui| {
-                            let mut on = it.enabled;
-                            let resp = ui.add_enabled(it.can_toggle, egui::Checkbox::without_text(&mut on));
-                            if resp.changed() {
-                                toggle = Some((idx, on));
-                            }
-                            if !it.can_toggle {
-                                let tip = match it.source {
-                                    Source::Service => "Protected by Windows and cannot be changed here. Select the row for why.",
-                                    Source::RegistryRunOnce => "Runs only once; delete it instead of disabling.",
-                                    _ => "This entry cannot be switched off here. Select the row for details.",
-                                };
-                                resp.on_hover_text(tip);
-                            }
-                        });
-                        row.col(|ui| {
-                            let mut text = RichText::new(&it.name);
-                            if !it.enabled {
-                                text = text.weak();
-                            }
-                            ui.add(egui::Label::new(text).truncate());
-                        });
-                        row.col(|ui| { ui.label(it.source.short()); });
-                        row.col(|ui| { ui.label(it.scope.label()); });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&it.command).weak()).truncate())
-                                .on_hover_text(&it.command);
-                        });
-                        if row.response().clicked() {
-                            clicked = Some(it.id.clone());
-                        }
-                    });
-                });
-
-            if let Some(col) = header_click {
-                // "On" groups by state, so enabled-first reads best; names/commands
-                // read best A to Z.
-                self.startup_sort.click(col, col == StartupCol::On);
-            }
-            if let Some(id) = clicked {
-                self.selected = if self.selected.as_deref() == Some(id.as_str()) { None } else { Some(id) };
-            }
-            if let Some((idx, on)) = toggle {
-                self.toggle_item(idx, on);
-            }
-        });
     }
 
-    fn item_details(&mut self, ui: &mut egui::Ui, id: &str) {
+    pub fn quit(&mut self) {
+        self.persist_settings();
+        // Dropping the tray icon removes it from the notification area at once.
+        self.tray = None;
+        std::process::exit(0);
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.startup_sort = (self.startup_sort.col.name().to_string(), self.startup_sort.asc);
+        self.settings.app_sort = (self.app_sort.col.name().to_string(), self.app_sort.asc);
+        if self.settings == self.saved_settings {
+            return;
+        }
+        if self.settings.start_mode != self.saved_settings.start_mode {
+            match installer::apply_start_mode(self.settings.start_mode) {
+                Ok(()) => {
+                    let msg = match self.settings.start_mode {
+                        StartMode::Off => "Autostart Manager will no longer start with Windows.",
+                        StartMode::Normal => "Autostart Manager will start in the tray when you sign in.",
+                        StartMode::Elevated => "Autostart Manager will start elevated in the tray when you sign in.",
+                    };
+                    self.set_status(msg, false);
+                    self.request_scan();
+                }
+                Err(e) => {
+                    self.settings.start_mode = self.saved_settings.start_mode;
+                    self.set_status(e, true);
+                }
+            }
+        }
+        let interval_changed = self.settings.watch_interval_secs != self.saved_settings.watch_interval_secs
+            || self.settings.watch_enabled != self.saved_settings.watch_enabled;
+        store::save(store::SETTINGS_FILE, &self.settings);
+        self.shared.lock().unwrap().settings = self.settings.clone();
+        self.saved_settings = self.settings.clone();
+        if interval_changed {
+            // Wake the scanner so it picks up the new schedule.
+            self.request_scan();
+        }
+    }
+
+    // ----- actions on startup entries -----------------------------------------
+
+    /// Enable or disable one entry, recording it in the history and the
+    /// keep-disabled list. Returns true on success.
+    pub fn set_item_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(idx) = self.items.iter().position(|i| i.id == id) else { return false };
+        let before = self.items[idx].clone();
+        match sources::set_enabled(&before, enabled) {
+            Ok(()) => {
+                self.items[idx].enabled = enabled;
+                self.history.record(if enabled { Action::Enabled } else { Action::Disabled }, &before, None, "");
+                let mut sh = self.shared.lock().unwrap();
+                if enabled {
+                    sh.unblock(&before);
+                } else {
+                    sh.block(&before);
+                }
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("{}: {e}", before.name), true);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_item(&mut self, id: &str, enabled: bool) {
+        let name = self.item(id).map(|i| i.name.clone()).unwrap_or_default();
+        if self.set_item_enabled(id, enabled) {
+            self.set_status(format!("{} {name}", if enabled { "Enabled" } else { "Disabled" }), false);
+        }
+    }
+
+    /// Enable or disable several entries at once.
+    pub fn set_many_enabled(&mut self, ids: &[String], enabled: bool) {
+        let mut done = 0;
+        let mut failed = 0;
+        for id in ids {
+            let Some(it) = self.item(id) else { continue };
+            if !it.can_toggle || it.enabled == enabled {
+                continue;
+            }
+            if self.set_item_enabled(id, enabled) {
+                done += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        let verb = if enabled { "Enabled" } else { "Disabled" };
+        if failed == 0 {
+            self.set_status(format!("{verb} {done} entr{}", if done == 1 { "y" } else { "ies" }), false);
+        } else {
+            self.set_status(format!("{verb} {done}, {failed} failed (see Activity for details; some need administrator rights)"), true);
+        }
+    }
+
+    pub fn delete_items(&mut self, ids: &[String]) {
+        let mut done = 0;
+        let mut last_error = None;
+        for id in ids {
+            let Some(it) = self.item(id).cloned() else { continue };
+            if !it.can_delete {
+                continue;
+            }
+            let result = sources::backup_for_delete(&it).and_then(|backup| sources::delete(&it).map(|_| backup));
+            match result {
+                Ok(backup) => {
+                    self.history.record(Action::Deleted, &it, backup, "");
+                    self.shared.lock().unwrap().unblock(&it);
+                    self.items.retain(|i| i.id != *id);
+                    done += 1;
+                }
+                Err(e) => last_error = Some(format!("{}: {e}", it.name)),
+            }
+        }
+        self.selection.retain(|id| self.items.iter().any(|i| &i.id == id));
+        match last_error {
+            Some(e) => self.set_status(e, true),
+            None => self.set_status(
+                format!("Deleted {done} entr{}. Undo is available in Activity.", if done == 1 { "y" } else { "ies" }),
+                false,
+            ),
+        }
+    }
+
+    /// Replace an entry with a task that starts it a few minutes after logon.
+    pub fn delay_item(&mut self, id: &str) {
         let Some(it) = self.item(id).cloned() else { return };
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading(&it.name);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("✕").clicked() {
-                    self.selected = None;
-                }
-            });
-        });
-        ui.label(RichText::new(format!("{} · {}", it.source.label(), it.scope.label())).weak());
-        ui.separator();
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("Status");
-            ui.label(if it.enabled { "Enabled: starts with Windows" } else { "Disabled" });
-            ui.add_space(6.0);
-
-            ui.strong("Command");
-            ui.add(egui::Label::new(RichText::new(&it.command).monospace()).wrap());
-            ui.add_space(6.0);
-
-            ui.strong("Location");
-            ui.add(egui::Label::new(RichText::new(&it.location).monospace()).wrap());
-            ui.add_space(6.0);
-
-            if !it.details.is_empty() {
-                ui.strong("Details");
-                ui.add(egui::Label::new(&it.details).wrap());
-                ui.add_space(6.0);
-            }
-
-            if let Some(p) = &it.exe_path {
-                ui.strong("Executable");
-                let exists = p.exists();
-                ui.add(egui::Label::new(RichText::new(p.display().to_string()).monospace()).wrap());
-                if !exists {
-                    ui.label(RichText::new("File not found: this entry points at something that no longer exists.").color(Color32::from_rgb(230, 180, 80)));
-                }
-                ui.add_space(6.0);
-            }
-
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if it.can_toggle {
-                    let label = if it.enabled { "Disable" } else { "Enable" };
-                    if ui.button(label).clicked() {
-                        if let Some(idx) = self.items.iter().position(|i| i.id == id) {
-                            self.toggle_item(idx, !it.enabled);
-                        }
-                    }
-                }
-                if let Some(p) = it.exe_path.as_ref().filter(|p| p.exists()) {
-                    if ui.button("Open file location").clicked() {
-                        elevation::reveal_in_explorer(p);
-                    }
-                }
-                match it.source {
-                    Source::RegistryRun | Source::RegistryRunOnce => {
-                        if ui.button("Open in Registry Editor").clicked() {
-                            elevation::open_regedit_at(&it.location);
-                        }
-                    }
-                    Source::StartupFolder => {
-                        if ui.button("Open folder").clicked() {
-                            elevation::shell_open(&it.location, None);
-                        }
-                    }
-                    Source::ScheduledTask => {
-                        if ui.button("Open Task Scheduler").clicked() {
-                            elevation::shell_open("taskschd.msc", None);
-                        }
-                    }
-                    Source::Service => {
-                        if ui.button("Open Services").clicked() {
-                            elevation::shell_open("services.msc", None);
-                        }
-                    }
-                    Source::StoreApp => {
-                        if ui.button("Open Startup settings").clicked() {
-                            elevation::shell_open("ms-settings:startupapps", None);
-                        }
-                    }
-                }
-                if ui.button("Copy command").clicked() {
-                    ui.ctx().copy_text(it.command.clone());
-                }
-                if it.can_delete {
-                    if ui.add(egui::Button::new(RichText::new("Delete entry").color(Color32::from_rgb(255, 130, 130)))).clicked() {
-                        self.confirm = Some(Pending::Delete(id.to_string()));
-                    }
-                }
-            });
-        });
-    }
-
-    fn running_tab(&mut self, ui: &mut egui::Ui) {
-        let sel = self.selected_app.clone();
-        if let Some(key) = sel.as_deref() {
-            if self.group(key).is_some() {
-                egui::Panel::right("app_details")
-                    .resizable(true)
-                    .default_size(380.0)
-                    .min_size(280.0)
-                    .show(ui, |ui| self.app_details(ui, key));
-            }
+        let minutes = self.settings.delay_minutes.clamp(1, 60);
+        let (exe, args) = split_command(&it.command);
+        if exe.is_empty() {
+            self.set_status(format!("{}: no command to delay", it.name), true);
+            return;
         }
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            let snap = &self.snap;
-            let frac = if snap.total_memory > 0 { snap.used_memory as f64 / snap.total_memory as f64 } else { 0.0 };
-            ui.horizontal(|ui| {
-                ui.strong("System memory");
-                ui.label(format!(
-                    "{} of {} used ({:.0}%) · {} available",
-                    processes::fmt_bytes(snap.used_memory),
-                    processes::fmt_bytes(snap.total_memory),
-                    frac * 100.0,
-                    processes::fmt_bytes(snap.available_memory)
-                ));
-                ui.label(RichText::new(format!("· {} processes in {} apps", snap.process_count, snap.groups.len())).weak());
-            });
-            let bar_color = if frac > 0.9 { Color32::from_rgb(220, 80, 80) } else if frac > 0.75 { Color32::from_rgb(230, 170, 60) } else { Color32::from_rgb(80, 160, 230) };
-            ui.add(egui::ProgressBar::new(frac as f32).fill(bar_color).desired_height(14.0));
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.proc_search).hint_text("Search running apps").desired_width(260.0));
-                ui.checkbox(&mut self.show_windows_procs, "Show Windows processes");
-                ui.label(RichText::new("Updates every 2 seconds. Click an app for details and Force stop.").weak());
-            });
-            ui.separator();
-
-            let visible = self.visible_groups();
-            let groups = &self.snap.groups;
-            let selected = &self.selected_app;
-            let mut clicked: Option<String> = None;
-            let mut header_click: Option<AppCol> = None;
-            let sort = self.app_sort;
-
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .sense(egui::Sense::click())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::initial(260.0).at_least(120.0).clip(true))
-                .column(Column::initial(80.0).at_least(60.0))
-                .column(Column::initial(110.0).at_least(80.0))
-                .column(Column::initial(70.0).at_least(50.0))
-                .column(Column::remainder().at_least(150.0).clip(true))
-                .header(24.0, |mut h| {
-                    let a = |c| sort.col == c;
-                    h.col(|ui| { if sortable_header(ui, "App", a(AppCol::App), sort.asc) { header_click = Some(AppCol::App); } });
-                    h.col(|ui| { if sortable_header(ui, "Processes", a(AppCol::Processes), sort.asc) { header_click = Some(AppCol::Processes); } });
-                    h.col(|ui| { if sortable_header(ui, "Memory", a(AppCol::Memory), sort.asc) { header_click = Some(AppCol::Memory); } });
-                    h.col(|ui| { if sortable_header(ui, "CPU", a(AppCol::Cpu), sort.asc) { header_click = Some(AppCol::Cpu); } });
-                    h.col(|ui| { if sortable_header(ui, "Path", a(AppCol::Path), sort.asc) { header_click = Some(AppCol::Path); } });
-                })
-                .body(|body| {
-                    body.rows(24.0, visible.len(), |mut row| {
-                        let g = &groups[visible[row.index()]];
-                        row.set_selected(selected.as_deref() == Some(g.key.as_str()));
-                        row.col(|ui| {
-                            let mut t = RichText::new(&g.name);
-                            if g.protected {
-                                t = t.color(Color32::from_rgb(180, 180, 200));
-                            }
-                            ui.add(egui::Label::new(t).truncate());
-                        });
-                        row.col(|ui| { ui.label(g.pids.len().to_string()); });
-                        row.col(|ui| { ui.label(processes::fmt_bytes(g.memory)); });
-                        row.col(|ui| { ui.label(format!("{:.1}%", g.cpu)); });
-                        row.col(|ui| {
-                            let p = g.exe.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-                            ui.add(egui::Label::new(RichText::new(&p).weak()).truncate()).on_hover_text(&p);
-                        });
-                        if row.response().clicked() {
-                            clicked = Some(g.key.clone());
-                        }
-                    });
-                });
-
-            if let Some(col) = header_click {
-                // Text columns default to A to Z; the number columns to largest first,
-                // which is what you want when hunting a memory or CPU hog.
-                let default_asc = matches!(col, AppCol::App | AppCol::Path);
-                self.app_sort.click(col, default_asc);
-            }
-            if let Some(k) = clicked {
-                self.selected_app = if self.selected_app.as_deref() == Some(k.as_str()) { None } else { Some(k) };
-            }
+        let workdir = Path::new(&exe).parent().map(|p| p.display().to_string()).filter(|d| !d.is_empty());
+        let name = format!("Delayed - {}", sanitize_name(&it.name));
+        let description = format!(
+            "Starts {} {minutes} minute(s) after sign-in. Created by Autostart Manager. {}{}]",
+            it.name,
+            scheduled_tasks::DELAY_MARKER,
+            it.id
+        );
+        let created = scheduled_tasks::create_logon_task(&scheduled_tasks::NewTask {
+            name: &name,
+            exe: &exe,
+            args: &args,
+            workdir: workdir.as_deref(),
+            delay_minutes: minutes,
+            highest: false,
+            description: &description,
         });
+        let task_path = match created {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_status(format!("{}: {e}", it.name), true);
+                return;
+            }
+        };
+        if let Err(e) = sources::set_enabled(&it, false) {
+            // Without this the app would start twice; roll the task back.
+            let _ = scheduled_tasks::delete_task(&task_path);
+            self.set_status(format!("{}: {e}", it.name), true);
+            return;
+        }
+        self.shared.lock().unwrap().block(&it);
+        self.history.record(Action::Delayed, &it, Some(Backup::DelayTask { task_path }), format!("{minutes} min after sign-in"));
+        self.set_status(format!("{} will now start {minutes} min after you sign in", it.name), false);
+        self.request_scan();
     }
 
-    fn app_details(&mut self, ui: &mut egui::Ui, key: &str) {
-        let Some(g) = self.group(key).cloned() else { return };
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading(&g.name);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("✕").clicked() {
-                    self.selected_app = None;
-                }
-            });
-        });
-        ui.label(RichText::new(format!("{} · {} process(es) · {:.1}% CPU", processes::fmt_bytes(g.memory), g.pids.len(), g.cpu)).weak());
-        ui.separator();
-
-        let related: Vec<StartupItem> = processes::related_startup_items(&g, &self.items).into_iter().cloned().collect();
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(p) = &g.exe {
-                ui.strong("Executable");
-                ui.add(egui::Label::new(RichText::new(p.display().to_string()).monospace()).wrap());
-                ui.add_space(6.0);
-            }
-
-            ui.strong("Processes");
-            for pid in &g.pids {
-                if let Some(p) = self.snap.procs.iter().find(|p| p.pid == *pid) {
-                    ui.label(format!("PID {pid}  ·  {}", processes::fmt_bytes(p.memory)));
+    /// Undo a delay from the delayed task's own row.
+    pub fn remove_delay(&mut self, task_id: &str) {
+        let Some(task) = self.item(task_id).cloned() else { return };
+        let origin = scheduled_tasks::delay_origin(&task).and_then(|id| self.item(&id).cloned());
+        if let Err(e) = scheduled_tasks::delete_task(&task.location) {
+            self.set_status(format!("{}: {e}", task.name), true);
+            return;
+        }
+        match origin {
+            Some(orig) => {
+                let restored = sources::set_enabled(&orig, true);
+                self.shared.lock().unwrap().unblock(&orig);
+                self.history.record(Action::DelayRemoved, &orig, None, "");
+                match restored {
+                    Ok(()) => self.set_status(format!("{} starts normally again", orig.name), false),
+                    Err(e) => self.set_status(format!("Delay removed, but {} could not be re-enabled: {e}", orig.name), true),
                 }
             }
-            ui.add_space(6.0);
-
-            ui.strong("Startup entries for this app");
-            if related.is_empty() {
-                ui.label(RichText::new("None found. This app was started manually or by another app.").weak());
-            } else {
-                for it in &related {
-                    let state = if it.enabled { "on" } else { "off" };
-                    ui.label(format!("• {} ({}, {state})", it.name, it.source.short()));
-                }
-            }
-            ui.add_space(8.0);
-            ui.separator();
-
-            if g.protected {
-                ui.label(RichText::new("This is a critical Windows process. Ending it would crash or sign out Windows, so Force stop is disabled.").color(Color32::from_rgb(230, 180, 80)));
-            } else {
-                ui.label(RichText::new("Force stop ends every process of this app right now (like Android's Force stop).").weak());
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Force stop").color(Color32::WHITE)).fill(Color32::from_rgb(190, 60, 60))).clicked() {
-                        self.confirm = Some(Pending::ForceStop(key.to_string()));
-                    }
-                    if ui.add(egui::Button::new(RichText::new("Force stop & disable autostart").color(Color32::WHITE)).fill(Color32::from_rgb(150, 40, 40)))
-                        .on_hover_text("Ends all of the app's processes, stops its services and sets them to Manual, and switches off every startup entry so it stays gone after a reboot.")
-                        .clicked()
-                    {
-                        self.confirm = Some(Pending::ForceStopDisable(key.to_string()));
-                    }
-                    if let Some(p) = g.exe.as_ref().filter(|p| p.exists()) {
-                        if ui.button("Open file location").clicked() {
-                            elevation::reveal_in_explorer(p);
-                        }
-                    }
-                });
-            }
-        });
+            None => self.set_status("Delay removed. The original entry no longer exists.", false),
+        }
+        self.selection.clear();
+        self.request_scan();
     }
+
+    pub fn undo(&mut self, seq: u64) {
+        let entry = self.history.entries.iter().find(|e| e.seq == seq).cloned();
+        match self.history.undo(seq) {
+            Ok(msg) => {
+                if let Some(e) = entry {
+                    let mut sh = self.shared.lock().unwrap();
+                    match e.action {
+                        Action::Enabled => sh.block(&e.item),
+                        _ => sh.unblock(&e.item),
+                    }
+                }
+                self.set_status(msg, false);
+                self.request_scan();
+            }
+            Err(e) => self.set_status(format!("Undo failed: {e}"), true),
+        }
+    }
+
+    pub fn service_control(&mut self, name: &str, display: &str, start: bool) {
+        let result = if start { services::start(name) } else { services::stop(name) };
+        match result {
+            Ok(()) => {
+                self.history.record_note(
+                    if start { Action::ServiceStarted } else { Action::ServiceStopped },
+                    display,
+                    format!("Service name: {name}"),
+                );
+                self.set_status(format!("{} {display}", if start { "Started" } else { "Stopped" }), false);
+                self.services_at = None;
+                self.request_scan();
+            }
+            Err(e) => self.set_status(format!("{display}: {e}"), true),
+        }
+    }
+
+    // ----- confirmations ------------------------------------------------------
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.confirm else { return };
-        let (title, body, ok_label) = match pending {
-            Pending::Delete(id) => {
-                let name = self.item(id).map(|i| i.name.clone()).unwrap_or_default();
-                ("Delete startup entry?", format!("\"{name}\" will be removed permanently. The program itself is not uninstalled; it just won't start automatically."), "Delete")
+        let (title, body, ok_label): (&str, String, &str) = match pending {
+            Pending::Delete(ids) => {
+                let names: Vec<String> = ids.iter().filter_map(|id| self.item(id)).map(|i| i.name.clone()).collect();
+                let what = if names.len() == 1 { format!("\"{}\"", names[0]) } else { format!("{} entries", names.len()) };
+                ("Delete startup entry?", format!("{what} will be removed. The programs themselves are not uninstalled; they just won't start automatically. A backup is kept, so you can undo this from the Activity tab."), "Delete")
             }
             Pending::ForceStop(k) => {
                 let g = self.group(k);
@@ -709,19 +760,34 @@ impl App {
                 let g = self.group(k);
                 let name = g.map(|g| g.name.clone()).unwrap_or_default();
                 let related = g.map(|g| processes::related_startup_items(g, &self.items).len()).unwrap_or(0);
-                ("Force stop and disable autostart?", format!("\"{name}\" and any helper processes from its folder will be ended, and {related} startup entr{} will be switched off so it does not come back after a reboot. You can turn them back on from the Startup tab at any time.", if related == 1 { "y" } else { "ies" }), "Force stop & disable")
+                ("Force stop and disable autostart?", format!("\"{name}\" and any helper processes from its folder will be ended, and {related} startup entr{} will be switched off and kept off. You can turn them back on from the Startup tab or undo in Activity.", if related == 1 { "y" } else { "ies" }), "Force stop & disable")
             }
+            Pending::KillPid(pid, name) => (
+                "End this process?",
+                format!("End {name} (PID {pid})? Unsaved work in it will be lost."),
+                "End process",
+            ),
+            Pending::Uninstall => (
+                "Uninstall Autostart Manager?",
+                "The installed copy, its Start Menu shortcut and its own autostart entry will be removed, and the app will close. Your settings and history stay in your AppData folder.".to_string(),
+                "Uninstall",
+            ),
+            Pending::ClearHistory => (
+                "Clear the history?",
+                "All history entries and their saved backups will be removed. Past changes can then no longer be undone from here.".to_string(),
+                "Clear history",
+            ),
         };
 
         let mut decision: Option<bool> = None;
-        let modal = egui::Modal::new(Id::unique("confirm")).show(ctx, |ui| {
-            ui.set_width(420.0);
+        let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_width(440.0);
             ui.heading(title);
             ui.add_space(6.0);
             ui.label(body);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new(ok_label).color(Color32::WHITE)).fill(Color32::from_rgb(190, 60, 60))).clicked() {
+                if ui.add(ui::danger_button(ok_label)).clicked() {
                     decision = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -732,68 +798,167 @@ impl App {
         if modal.should_close() {
             decision = Some(false);
         }
-
         match decision {
             Some(true) => {
                 let pending = self.confirm.take().unwrap();
-                self.execute(pending, ctx);
+                self.execute(pending);
             }
             Some(false) => self.confirm = None,
             None => {}
         }
     }
 
-    fn execute(&mut self, pending: Pending, ctx: &egui::Context) {
+    fn execute(&mut self, pending: Pending) {
         match pending {
-            Pending::Delete(id) => {
-                if let Some(it) = self.item(&id).cloned() {
-                    match sources::delete(&it) {
-                        Ok(()) => {
-                            self.items.retain(|i| i.id != id);
-                            self.selected = None;
-                            self.set_status(format!("Deleted {}", it.name), false);
-                        }
-                        Err(e) => self.set_status(format!("{}: {e}", it.name), true),
-                    }
-                }
-            }
+            Pending::Delete(ids) => self.delete_items(&ids),
             Pending::ForceStop(k) => {
                 if let Some(g) = self.group(&k).cloned() {
                     let r = processes::force_stop(&self.snap, &g);
+                    self.history.record_note(Action::ForceStopped, &g.name, r.summary());
                     self.set_status(format!("{}: {}", g.name, r.summary()), !r.errors.is_empty());
                 }
             }
             Pending::ForceStopDisable(k) => {
                 if let Some(g) = self.group(&k).cloned() {
                     let r = processes::force_stop_and_disable(&self.snap, &g, &self.items);
+                    for it in &r.disabled_items {
+                        self.history.record(Action::Disabled, it, None, format!("Force stop of {}", g.name));
+                        self.shared.lock().unwrap().block(it);
+                    }
+                    self.history.record_note(Action::ForceStopped, &g.name, r.summary());
                     self.set_status(format!("{}: {}", g.name, r.summary()), !r.errors.is_empty());
-                    self.start_scan(ctx);
+                    self.request_scan();
                 }
             }
+            Pending::KillPid(pid, name) => match processes::kill_pid(pid) {
+                Ok(()) => {
+                    self.history.record_note(Action::ForceStopped, &name, format!("Ended PID {pid}"));
+                    self.set_status(format!("Ended {name} (PID {pid})"), false);
+                }
+                Err(e) => self.set_status(e, true),
+            },
+            Pending::Uninstall => match installer::uninstall() {
+                Ok(()) => self.quit(),
+                Err(e) => self.set_status(e, true),
+            },
+            Pending::ClearHistory => {
+                for e in self.history.entries.drain(..) {
+                    if let Some(Backup::File { backup, .. }) = e.backup {
+                        let _ = std::fs::remove_file(backup);
+                    }
+                }
+                store::save(store::HISTORY_FILE, &self.history);
+                self.set_status("History cleared", false);
+            }
         }
+    }
+
+    // ----- chrome -------------------------------------------------------------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("Autostart Manager");
+                ui.add_space(16.0);
+                ui.selectable_value(&mut self.tab, Tab::Startup, "  Startup items  ");
+                ui.selectable_value(&mut self.tab, Tab::Running, "  Running apps & memory  ");
+                let activity = if self.unread_alerts > 0 {
+                    format!("  Activity ({})  ", self.unread_alerts)
+                } else {
+                    "  Activity  ".to_string()
+                };
+                ui.selectable_value(&mut self.tab, Tab::Activity, activity);
+                ui.selectable_value(&mut self.tab, Tab::Settings, "  Settings  ");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.elevated {
+                        ui.label(RichText::new("Administrator").color(ui::GOOD));
+                    } else {
+                        if ui.button("Relaunch as administrator").clicked() {
+                            if elevation::relaunch_as_admin() {
+                                self.quit();
+                            } else {
+                                self.set_status("Elevation was cancelled or failed.", true);
+                            }
+                        }
+                        ui.label(RichText::new("Not elevated: all-users entries and services are read-only").color(ui::WARNING));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+        if self.tab == Tab::Activity {
+            self.unread_alerts = 0;
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(s) = &self.status {
+                    if s.at.elapsed() > Duration::from_secs(12) {
+                        self.status = None;
+                    } else {
+                        ui::dot(ui, if s.error { ui::CRITICAL } else { ui::GOOD });
+                        ui.label(&s.text);
+                    }
+                }
+                if self.status.is_none() {
+                    for w in &self.warnings {
+                        ui::dot(ui, ui::WARNING);
+                        ui.label(w);
+                    }
+                    if self.warnings.is_empty() {
+                        let watching = if self.settings.watch_enabled {
+                            format!("Watching startup entries every {} s", self.settings.watch_interval_secs)
+                        } else {
+                            "Watcher is off".to_string()
+                        };
+                        ui.label(RichText::new(watching).weak());
+                    }
+                }
+            });
+        });
     }
 }
 
 impl eframe::App for App {
+    /// Runs before every frame and also while the window is hidden in the tray, so
+    /// the watcher, alerts and tray menu keep working with no window on screen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.settings.close_to_tray && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            } else {
+                self.persist_settings();
+                self.tray = None;
+            }
+        }
+        self.persist_settings();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        self.poll();
         self.top_bar(ui);
         self.status_bar(ui);
         match self.tab {
             Tab::Startup => self.startup_tab(ui),
             Tab::Running => self.running_tab(ui),
+            Tab::Activity => self.activity_tab(ui),
+            Tab::Settings => self.settings_tab(ui),
         }
-        self.confirm_dialog(ctx);
+        self.confirm_dialog(&ctx);
         if self.status.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 }
 
-/// Background thread that refreshes the process snapshot every two seconds.
-fn spawn_monitor(ctx: egui::Context) -> Receiver<Snapshot> {
+/// Background thread that refreshes the process snapshot. `interval_ms` is adjusted
+/// by the UI: fast while the Running tab is open, slow when hidden in the tray.
+fn spawn_monitor(ctx: egui::Context, interval_ms: Arc<AtomicU64>) -> Receiver<Snapshot> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut mon = processes::Monitor::new();
@@ -803,8 +968,17 @@ fn spawn_monitor(ctx: egui::Context) -> Receiver<Snapshot> {
                 break;
             }
             ctx.request_repaint();
-            std::thread::sleep(Duration::from_secs(2));
+            // Sleep in short steps so a change of pace takes effect quickly.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(interval_ms.load(Ordering::Relaxed)) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     });
     rx
+}
+
+/// Source filter label helper shared by the tabs.
+pub fn source_filter_label(filter: Option<Source>) -> &'static str {
+    filter.map_or("All sources", Source::label)
 }
