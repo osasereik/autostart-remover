@@ -1,0 +1,34 @@
+[package]
+name = "autostart-manager"
+version = "0.1.0"
+edition = "2021"
+description = "See, enable and disable everything that starts with Windows: Run keys, startup folders, logon scheduled tasks and auto-start services."
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui_extras = { version = "0.38", default-features = false }
+winreg = "0.56"
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_Storage_FileSystem",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+codegen-units = 4
+
+[[bin]]
+name = "autostart-manager"
+path = "src/main.rs"
