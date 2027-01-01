@@ -102,12 +102,19 @@ pub fn uninstall() -> Result<(), String> {
     if dir.exists() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let script = format!("ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display());
+        // Wait for this process to exit, then remove the folder; try once more in
+        // case the file is still locked for a moment.
+        let d = dir.display();
+        let script = format!(
+            "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{d}\" & if exist \"{d}\" (ping -n 5 127.0.0.1 >nul & rmdir /s /q \"{d}\")"
+        );
+        // raw_arg: cmd.exe does not understand the quote escaping Rust applies to
+        // ordinary arguments, and the path needs its quotes intact.
         std::process::Command::new("cmd")
-            .args(["/c", &script])
+            .arg("/c")
+            .raw_arg(&script)
             .current_dir(std::env::temp_dir())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Could not schedule folder removal: {e}"))?;
     }

@@ -38,7 +38,7 @@ impl Tray {
             .ok()?;
 
         let (tx_menu, wake_menu) = (tx.clone(), wake.clone());
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let cmd = match e.id.0.as_str() {
                 "open" => TrayCmd::Open,
                 "scan" => TrayCmd::ScanNow,
@@ -47,7 +47,7 @@ impl Tray {
             };
             let _ = tx_menu.send(cmd);
             wake_menu(cmd);
-        }));
+        })));
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             let open = matches!(
                 e,

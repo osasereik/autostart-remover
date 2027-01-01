@@ -133,8 +133,15 @@ fn driver_item(name: &str, key: &RegKey) -> Option<StartupItem> {
         1 => "System start (loaded during kernel initialisation)",
         _ => "Automatic start",
     };
-    // Third-party drivers live in the Windows folder too, so the publisher decides.
-    let is_windows = company.is_empty() || company.to_lowercase().contains("microsoft");
+    // Third-party drivers live in the Windows folder too, so the folder says nothing.
+    // Drivers that ship with Windows are owned by a named INF (arcsas.inf), while
+    // ones installed later are owned by an oemNN.inf or by nothing at all.
+    let owners: Vec<String> = key.get_value("Owners").unwrap_or_default();
+    let inbox = owners.iter().any(|o| {
+        let o = o.trim().to_lowercase();
+        !o.is_empty() && !(o.starts_with("oem") && o[3..].trim_end_matches(".inf").chars().all(|c| c.is_ascii_digit()))
+    });
+    let is_windows = inbox || company.is_empty() || company.to_lowercase().contains("microsoft");
     let mut details = format!("{when} driver · Service name: {name}");
     if !company.is_empty() {
         details.push_str(&format!(" · {company}"));
@@ -352,11 +359,6 @@ pub fn start(service_name: &str) -> Result<(), String> {
         }
         Err(e) => Err(friendly(e)),
     }
-}
-
-/// Whether a service is running right now (None when it cannot be queried).
-pub fn is_running(service_name: &str) -> Option<bool> {
-    ScmHandle::open(SC_MANAGER_CONNECT).ok()?.is_running(service_name)
 }
 
 #[derive(Clone, Debug)]

@@ -84,6 +84,16 @@ impl AppCol {
     }
 }
 
+/// Steps of starting hidden in the tray. The UI framework always shows its window
+/// after the first frame, so the window is cloaked, hidden once it has been shown,
+/// and then uncloaked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartHide {
+    No,
+    WaitShown,
+    WaitHidden,
+}
+
 pub enum Pending {
     Delete(Vec<String>),
     ForceStop(String),
@@ -163,8 +173,14 @@ pub struct App {
     pub status: Option<Status>,
     pub confirm: Option<Pending>,
     tray: Option<Tray>,
+    ctx: egui::Context,
+    quitting: bool,
     window_hidden: bool,
+    start_hide: StartHide,
     tray_notice_shown: bool,
+    /// Test hook (AUTOSTART_DEBUG_SELECT): select the first entry and app whose
+    /// name contains this text, so the details panels can be checked unattended.
+    debug_select: Option<String>,
     /// Kept so the single-instance mutex lives as long as the app.
     _instance: Option<instance::Guard>,
 }
@@ -207,8 +223,23 @@ impl App {
         // The uninstaller asks a running copy to exit so its files can be removed.
         instance::listen(instance::QUIT_EVENT, || std::process::exit(0));
 
+        let start_hide = if start_hidden && tray.is_some() {
+            instance::set_cloaked(true);
+            StartHide::WaitShown
+        } else {
+            StartHide::No
+        };
+
+        let args: Vec<String> = std::env::args().collect();
+        let tab = match args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).map(String::as_str) {
+            Some("running") => Tab::Running,
+            Some("activity") => Tab::Activity,
+            Some("settings") => Tab::Settings,
+            _ => Tab::Startup,
+        };
+
         Self {
-            tab: Tab::Startup,
+            tab,
             elevated: elevation::is_elevated(),
             startup_sort: Sort { col: StartupCol::from_name(&settings.startup_sort.0), asc: settings.startup_sort.1 },
             app_sort: Sort { col: AppCol::from_name(&settings.app_sort.0), asc: settings.app_sort.1 },
@@ -240,8 +271,12 @@ impl App {
             status: None,
             confirm: None,
             tray,
+            ctx,
+            quitting: false,
             window_hidden: start_hidden,
+            start_hide,
             tray_notice_shown: false,
+            debug_select: std::env::var("AUTOSTART_DEBUG_SELECT").ok().map(|s| s.to_lowercase()),
             _instance: guard,
         }
     }
@@ -313,6 +348,11 @@ impl App {
     // ----- background polling -------------------------------------------------
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // The window can be brought back from outside (a second launch, the tray),
+        // so ask Windows rather than trusting our own bookkeeping.
+        if let Some(visible) = instance::window_visible() {
+            self.window_hidden = !visible;
+        }
         while let Ok(outcome) = self.scanner.rx.try_recv() {
             self.apply_outcome(outcome);
         }
@@ -330,6 +370,16 @@ impl App {
                 ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)
             });
             self.files.insert(path, FileEntry { info: Some(info), texture });
+        }
+
+        if let Some(needle) = self.debug_select.clone() {
+            if self.selection.is_empty() {
+                self.selection =
+                    self.items.iter().filter(|i| i.name.to_lowercase().contains(&needle)).map(|i| i.id.clone()).collect();
+            }
+            if self.selected_app.is_none() {
+                self.selected_app = self.snap.groups.iter().find(|g| g.name.to_lowercase().contains(&needle)).map(|g| g.key.clone());
+            }
         }
 
         let cmds: Vec<TrayCmd> = self.tray.as_ref().map(|t| t.rx.try_iter().collect()).unwrap_or_default();
@@ -435,6 +485,12 @@ impl App {
         let pids: HashSet<u32> = self.snap.procs.iter().map(|p| p.pid).collect();
         self.suspended.retain(|p| pids.contains(p));
 
+        if let Some(tray) = &self.tray {
+            let pct = self.snap.used_memory as f64 / self.snap.total_memory.max(1) as f64 * 100.0;
+            let on = self.items.iter().filter(|i| i.enabled && !i.is_windows).count();
+            tray.set_tooltip(&format!("Autostart Manager\nMemory in use: {pct:.0}%\nThird-party startup entries on: {on}"));
+        }
+
         self.check_memory_alerts(now);
         self.request_file_info();
     }
@@ -511,10 +567,18 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        self.quitting = true;
         self.persist_settings();
         // Dropping the tray icon removes it from the notification area at once.
         self.tray = None;
-        std::process::exit(0);
+        // Close normally so the window size is saved. A hidden window may never
+        // process that, so make sure the process ends either way.
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.ctx.request_repaint();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::process::exit(0);
+        });
     }
 
     fn persist_settings(&mut self) {
@@ -557,6 +621,13 @@ impl App {
     /// keep-disabled list. Returns true on success.
     pub fn set_item_enabled(&mut self, id: &str, enabled: bool) -> bool {
         let Some(idx) = self.items.iter().position(|i| i.id == id) else { return false };
+        // Switching a delayed entry back on means dropping the delay; otherwise it
+        // would start twice, once at sign-in and once from the delay task.
+        if enabled {
+            if let Some(task) = self.delay_task_for(id) {
+                return self.remove_delay(&task.id);
+            }
+        }
         let before = self.items[idx].clone();
         match sources::set_enabled(&before, enabled) {
             Ok(()) => {
@@ -579,6 +650,11 @@ impl App {
 
     pub fn toggle_item(&mut self, id: &str, enabled: bool) {
         let name = self.item(id).map(|i| i.name.clone()).unwrap_or_default();
+        if enabled && self.delay_task_for(id).is_some() {
+            // remove_delay reports its own result.
+            self.set_item_enabled(id, true);
+            return;
+        }
         if self.set_item_enabled(id, enabled) {
             self.set_status(format!("{} {name}", if enabled { "Enabled" } else { "Disabled" }), false);
         }
@@ -681,28 +757,48 @@ impl App {
         self.request_scan();
     }
 
-    /// Undo a delay from the delayed task's own row.
-    pub fn remove_delay(&mut self, task_id: &str) {
-        let Some(task) = self.item(task_id).cloned() else { return };
+    /// Undo a delay, given the delayed task's own id. Returns true when the original
+    /// entry starts normally again.
+    pub fn remove_delay(&mut self, task_id: &str) -> bool {
+        let Some(task) = self.item(task_id).cloned() else { return false };
         let origin = scheduled_tasks::delay_origin(&task).and_then(|id| self.item(&id).cloned());
         if let Err(e) = scheduled_tasks::delete_task(&task.location) {
             self.set_status(format!("{}: {e}", task.name), true);
-            return;
+            return false;
         }
-        match origin {
+        // Reflect the change now; the rescan below confirms it a moment later.
+        self.items.retain(|i| i.id != task.id);
+        self.selection.retain(|id| *id != task.id);
+        let ok = match origin {
             Some(orig) => {
                 let restored = sources::set_enabled(&orig, true);
                 self.shared.lock().unwrap().unblock(&orig);
+                // The delay is gone, so its own history line has nothing left to undo.
+                if let Some(e) = self.history.entries.iter_mut().rev().find(|e| e.action == Action::Delayed && e.item.id == orig.id && !e.undone) {
+                    e.undone = true;
+                }
                 self.history.record(Action::DelayRemoved, &orig, None, "");
                 match restored {
-                    Ok(()) => self.set_status(format!("{} starts normally again", orig.name), false),
-                    Err(e) => self.set_status(format!("Delay removed, but {} could not be re-enabled: {e}", orig.name), true),
+                    Ok(()) => {
+                        if let Some(it) = self.items.iter_mut().find(|i| i.id == orig.id) {
+                            it.enabled = true;
+                        }
+                        self.set_status(format!("{} starts normally again", orig.name), false);
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Delay removed, but {} could not be re-enabled: {e}", orig.name), true);
+                        false
+                    }
                 }
             }
-            None => self.set_status("Delay removed. The original entry no longer exists.", false),
-        }
-        self.selection.clear();
+            None => {
+                self.set_status("Delay removed. The original entry no longer exists.", false);
+                false
+            }
+        };
         self.request_scan();
+        ok
     }
 
     pub fn undo(&mut self, seq: u64) {
@@ -926,9 +1022,27 @@ impl eframe::App for App {
     /// Runs before every frame and also while the window is hidden in the tray, so
     /// the watcher, alerts and tray menu keep working with no window on screen.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        match self.start_hide {
+            StartHide::No => {}
+            StartHide::WaitShown => {
+                if instance::window_visible() == Some(true) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.start_hide = StartHide::WaitHidden;
+                }
+                ctx.request_repaint();
+            }
+            StartHide::WaitHidden => {
+                if instance::window_visible() == Some(false) {
+                    instance::set_cloaked(false);
+                    self.start_hide = StartHide::No;
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        }
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.settings.close_to_tray && self.tray.is_some() {
+            if !self.quitting && self.settings.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             } else {

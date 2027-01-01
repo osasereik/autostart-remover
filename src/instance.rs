@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowThreadProcessId, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
     SW_SHOW, WM_NULL,
 };
 
@@ -89,8 +89,21 @@ pub fn listen(name: &'static str, on_signal: impl Fn() + Send + 'static) {
     });
 }
 
-/// This process's main window, found by title and owner.
+/// This process's main window, found by title and owner. The handle is remembered,
+/// since this is asked on every frame.
 pub fn own_window() -> Option<HWND> {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    static CACHED: AtomicIsize = AtomicIsize::new(0);
+    let cached = HWND(CACHED.load(Ordering::Relaxed) as *mut _);
+    if !cached.is_invalid() && unsafe { IsWindow(Some(cached)).as_bool() } {
+        return Some(cached);
+    }
+    let found = find_own_window()?;
+    CACHED.store(found.0 as isize, Ordering::Relaxed);
+    Some(found)
+}
+
+fn find_own_window() -> Option<HWND> {
     let title = HSTRING::from(WINDOW_TITLE);
     let me = std::process::id();
     let mut prev: Option<HWND> = None;
@@ -111,6 +124,24 @@ pub fn own_window() -> Option<HWND> {
         }
     }
     None
+}
+
+/// Whether the main window is on screen (false while hidden in the tray). None
+/// before the window exists.
+pub fn window_visible() -> Option<bool> {
+    own_window().map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+}
+
+/// Cloak or uncloak the main window. A cloaked window counts as visible but is not
+/// drawn on screen; used to start in the tray without the window flashing up.
+pub fn set_cloaked(cloaked: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    if let Some(hwnd) = own_window() {
+        let value: i32 = cloaked.into();
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value as *const i32 as *const _, 4);
+        }
+    }
 }
 
 /// Show and focus the main window with plain Win32 calls. Used when the window is

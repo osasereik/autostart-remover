@@ -383,3 +383,49 @@ pub fn fmt_bytes(b: u64) -> String {
         format!("{b:.0} B")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{kill_pid, set_suspended};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A harmless child process that runs for roughly `count - 1` seconds.
+    fn ping(count: u32) -> Child {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("ping")
+            .args(["-n", &count.to_string(), "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("ping should start")
+    }
+
+    fn exits_within(child: &mut Child, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn suspend_freezes_and_resume_thaws() {
+        let mut child = ping(2); // finishes in about a second if left alone
+        set_suspended(child.id(), true).unwrap();
+        assert!(!exits_within(&mut child, Duration::from_millis(2500)), "a suspended process must not finish");
+        set_suspended(child.id(), false).unwrap();
+        assert!(exits_within(&mut child, Duration::from_secs(8)), "a resumed process must run to the end");
+    }
+
+    #[test]
+    fn kill_ends_a_process() {
+        let mut child = ping(60);
+        kill_pid(child.id()).unwrap();
+        assert!(exits_within(&mut child, Duration::from_secs(3)));
+    }
+}

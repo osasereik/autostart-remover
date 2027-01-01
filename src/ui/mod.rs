@@ -43,14 +43,22 @@ impl<C: PartialEq + Copy> Sort<C> {
 
 /// Draw a clickable column header with a sort arrow; returns true when clicked.
 pub fn sortable_header(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool {
-    let caption = if active {
-        format!("{label} {}", if asc { '\u{25B2}' } else { '\u{25BC}' })
-    } else {
-        label.to_string()
-    };
-    ui.add(egui::Button::new(RichText::new(caption).strong()).frame(false).fill(Color32::TRANSPARENT))
+    let clicked = ui
+        .add(egui::Button::new(RichText::new(label).strong()).frame(false).fill(Color32::TRANSPARENT))
         .on_hover_text("Click to sort")
-        .clicked()
+        .clicked();
+    if active {
+        // Painted rather than typed: the bundled font has no arrow glyphs.
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        let (c, w, h) = (rect.center(), 3.5, 2.5);
+        let points = if asc {
+            vec![egui::pos2(c.x, c.y - h), egui::pos2(c.x + w, c.y + h), egui::pos2(c.x - w, c.y + h)]
+        } else {
+            vec![egui::pos2(c.x - w, c.y - h), egui::pos2(c.x + w, c.y - h), egui::pos2(c.x, c.y + h)]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(points, INK_2, egui::Stroke::NONE));
+    }
+    clicked
 }
 
 /// A small filled circle used as a status mark beside a text label.

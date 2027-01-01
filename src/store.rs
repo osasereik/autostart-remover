@@ -7,10 +7,14 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("AutostartManager");
+    // AUTOSTART_DATA_DIR redirects everything, so a test run cannot touch real data.
+    let dir = match std::env::var_os("AUTOSTART_DATA_DIR") {
+        Some(custom) => PathBuf::from(custom),
+        None => std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AutostartManager"),
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

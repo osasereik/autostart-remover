@@ -1,8 +1,8 @@
 [package]
 name = "autostart-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "See, enable and disable everything that starts with Windows: Run keys, startup folders, logon scheduled tasks and auto-start services."
+description = "See and control everything that starts with Windows, watch for new startup entries, and manage running apps and memory."
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence"] }
@@ -31,6 +31,7 @@ windows = { version = "0.101", features = [
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_Wmi",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",

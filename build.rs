@@ -1,7 +1,10 @@
-// Embeds the application icon and manifest into the .exe.
+// Embeds the application icon into the .exe.
 // The icon is drawn by src/icon.rs, so this writes an .ico from the same code and
 // compiles it with windres (part of MinGW). If windres is missing the build still
 // succeeds, just without an embedded icon.
+//
+// No manifest is embedded on purpose: MinGW already links a default one
+// (asInvoker, long paths), and the linker refuses to merge a second.
 
 use std::path::Path;
 use std::process::Command;
@@ -11,7 +14,6 @@ include!("src/icon.rs");
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon.rs");
-    println!("cargo:rerun-if-changed=app.manifest");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -19,10 +21,9 @@ fn main() {
     let ico = Path::new(&out).join("app.ico");
     std::fs::write(&ico, build_ico(&[16, 20, 24, 32, 40, 48, 64, 256])).unwrap();
 
-    let manifest = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
     let rc = Path::new(&out).join("app.rc");
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
-    std::fs::write(&rc, format!("1 ICON \"{}\"\n1 24 \"{}\"\n", esc(&ico), esc(&manifest))).unwrap();
+    std::fs::write(&rc, format!("1 ICON \"{}\"\n", esc(&ico))).unwrap();
 
     let obj = Path::new(&out).join("app_res.o");
     let status = Command::new("windres")
